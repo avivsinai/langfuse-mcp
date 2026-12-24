@@ -4130,8 +4130,9 @@ async def list_prompts(
                     "versions": p.get("versions", []),
                     "labels": p.get("labels", []),
                     "tags": p.get("tags", []),
-                    "lastUpdatedAt": p.get("lastUpdatedAt") or p.get("updatedAt"),
-                    "lastConfig": p.get("lastConfig") or p.get("config"),
+                    "lastUpdatedAt": p.get("lastUpdatedAt") or p.get("last_updated_at") or p.get("updatedAt"),
+                    # An empty config is a value of its own, so only None falls through
+                    "lastConfig": next((p[key] for key in ("lastConfig", "last_config", "config") if p.get(key) is not None), None),
                 }
             )
 
