@@ -1239,7 +1239,7 @@ def _list_traces(
 def _list_observations(
     langfuse_client: Any,
     *,
-    limit: int,
+    limit: int | None,
     page: int,
     from_start_time: datetime | None,
     to_start_time: datetime | None,
@@ -1254,13 +1254,18 @@ def _list_observations(
     """Fetch observations via Observations API v2, falling back to the page-based v1 listing where v2 is not served.
 
     ``expand_metadata`` names metadata keys to return untruncated on v2, which cuts metadata
-    values at 200 characters by default.
+    values at 200 characters by default. ``limit=None`` returns every match on v2, or raises at the request
+    cap; the v1 route filters metadata after paging, so there it returns ``page`` at the largest page size.
     """
     v2_method = _compat.get_observations_v2_method(langfuse_client)
     if v2_method is not None:
         conditions, metadata_rest = _v2_metadata_conditions(metadata)
         # The parent id has no documented filter column. No caller combines it with metadata.
-        query: dict[str, Any] = {"parent_observation_id": parent_observation_id}
+        query: dict[str, Any] = {
+            "fields": V2_FULL_FIELDS,
+            "expand_metadata": expand_metadata,
+            "parent_observation_id": parent_observation_id,
+        }
         if conditions:
             columns = (("name", name), ("userId", user_id), ("type", obs_type), ("traceId", trace_id))
             conditions += [{"type": "string", "column": column, "operator": "=", "value": value} for column, value in columns if value]
@@ -1281,14 +1286,10 @@ def _list_observations(
                 to_start_time=to_start_time,
             )
         try:
-            rows, next_cursor = _v2_page(
-                v2_method,
-                page=page or 1,
-                limit=limit or 50,
-                fields=V2_FULL_FIELDS,
-                expand_metadata=expand_metadata,
-                **query,
-            )
+            if limit is None:
+                rows, next_cursor = _v2_collect(v2_method, limit=V2_MAX_LIMIT, **query), None
+            else:
+                rows, next_cursor = _v2_page(v2_method, page=page or 1, limit=limit or 50, **query)
         except Exception as exc:
             if not _route_missing(exc):
                 raise
@@ -1307,7 +1308,7 @@ def _list_observations(
     method, mode = list_method
 
     list_kwargs: dict[str, Any] = {
-        "limit": limit or None,
+        "limit": LEGACY_MAX_LIMIT if limit is None else limit or None,
         "name": name,
         "user_id": user_id,
         "type": obs_type,
@@ -2882,12 +2883,12 @@ def _list_route_decision_records(
     execution_type: str | None,
     callable: bool | None,
     page: int,
-    limit: int,
+    limit: int | None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """List generic route-decision observations using only the stable metadata contract."""
     age = validate_age(age)
     page = _normalize_field_default(page) or 1
-    limit = _normalize_field_default(limit) or 50
+    limit = _normalize_field_default(limit)
     trace_id = _normalize_field_default(trace_id)
 
     metadata_filter = _route_decision_metadata_filter(
@@ -3012,7 +3013,7 @@ async def get_route_decision(
     normalized_decision_id = _normalize_field_default(decision_id)
 
     try:
-        # A v2 page can be empty while more pages exist, and the legacy route filters after paging.
+        # The v1 route filters metadata after paging, so a page without a match does not mean "not found".
         for page in range(1, V2_PAGE_WALK_MAX + 1):
             decisions, pagination, metadata_filter = _list_route_decision_records(
                 _resolve_client(state, ctx),
@@ -3026,7 +3027,7 @@ async def get_route_decision(
                 execution_type=None,
                 callable=None,
                 page=page,
-                limit=LEGACY_MAX_LIMIT,
+                limit=None,
             )
             if decisions or pagination.get("next_page") is None:
                 break

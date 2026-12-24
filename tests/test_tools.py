@@ -7,6 +7,7 @@ import base64
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import wraps
 from types import SimpleNamespace
 from typing import Any
 
@@ -434,6 +435,30 @@ def test_route_decision_is_found_behind_newer_spans(tmp_path):
 
     assert fetched["metadata"]["found"] is True
     assert [decision["observation_id"] for decision in listed["data"]] == ["route_ok"]
+
+
+def test_get_route_decision_follows_empty_v2_pages_once(tmp_path):
+    """A v2 page can be empty while a cursor is present; each cursor is requested one time."""
+    from langfuse_mcp.__main__ import MCPState, get_route_decision
+
+    client = FakeLangfuseV4()
+    _seed_route_decision_observations(client)
+    serve = client.api.observations.get_many
+    cursors = []
+
+    @wraps(serve)
+    def get_many(*, cursor=None, **kwargs):
+        cursors.append(cursor)
+        position = int(cursor or 0)
+        return serve(**kwargs) if position == 3 else FakePaginatedResponse(data=[], meta={"cursor": str(position + 1)})
+
+    client.api.observations.get_many = get_many
+    ctx = FakeContext(MCPState(langfuse_client=client, dump_dir=str(tmp_path)))
+
+    result = asyncio.run(get_route_decision(ctx, decision_id="dec_low", age=10))
+
+    assert result["metadata"]["found"] is True
+    assert cursors == [None, "1", "2", "3"]
 
 
 def test_get_route_decision_walks_pages_on_the_legacy_route(state):
