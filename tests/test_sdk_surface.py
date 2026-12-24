@@ -156,8 +156,10 @@ def test_evicted_clients_leave_no_thread_behind():
     """Threads grow with the clients in the cache, not with every client the server has ever created."""
     source = """
 def threads_after(clients):
-    for n in range(clients):
-        client_of(f"pk-{n}", "sk")
+    created = [client_of(f"pk-{n}", "sk") for n in range(clients)]
+    for evicted in created[:-2]:
+        for thread in evicted._resources.prompt_cache._task_manager._consumers:
+            thread.join(1)
     return threading.active_count()
 
 print(json.dumps({"full_cache": threads_after(2), "after_evictions": threads_after(5)}))
@@ -165,3 +167,26 @@ print(json.dumps({"full_cache": threads_after(2), "after_evictions": threads_aft
     threads = _probe(_CALLERS + source)
 
     assert threads["after_evictions"] == threads["full_cache"], "evicted clients left threads behind"
+
+
+def test_eviction_does_not_wait_for_a_prompt_refresh():
+    """Eviction runs under the lock that every HTTP caller takes, so a slow refresh must not hold it."""
+    source = """
+refreshing, upstream_answers = threading.Event(), threading.Event()
+
+def slow_refresh():
+    refreshing.set()
+    upstream_answers.wait()
+
+client_of("pk-0", "sk")._resources.prompt_cache.add_refresh_prompt_task("prompt", slow_refresh)
+refreshing.wait()
+client_of("pk-1", "sk")
+new_caller = threading.Thread(target=client_of, args=("pk-2", "sk"))
+new_caller.start()
+new_caller.join(2)
+waited = new_caller.is_alive()
+upstream_answers.set()
+new_caller.join()
+print(json.dumps({"waited": waited}))
+"""
+    assert not _probe(_CALLERS + source)["waited"], "a new caller waited for the prompt refresh of an evicted client"
