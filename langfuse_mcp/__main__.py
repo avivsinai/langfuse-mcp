@@ -273,6 +273,9 @@ ESSENTIAL_FIELDS = [
     "status_message",
     "user_id",
     "session_id",
+    "trace_count",
+    "first_timestamp",
+    "last_timestamp",
 ]
 
 
@@ -833,6 +836,9 @@ V2_PAGE_WALK_MAX = 50
 V2_SCAN_MAX_REQUESTS = 50
 V2_MAX_LIMIT = 1000
 SCORES_V3_MAX_LIMIT = 100
+LEGACY_MAX_LIMIT = 100  # The v1 routes reject a larger limit.
+# Session tools list every trace, but read observations (one request per trace) only for the newest ones.
+SESSION_OBSERVATION_TRACES = 100
 V2_FULL_FIELDS = "core,basic,time,io,metadata,model,usage,prompt,metrics,trace_context"
 V2_TRACE_ROOT_FIELDS = "core,basic,time,io,metadata,metrics,trace_context"
 V2_TRACE_COST_FIELDS = "core,basic,usage"
@@ -922,6 +928,25 @@ def _is_virtual_trace_root(row: Any) -> bool:
 def _v2_timestamp(value: datetime) -> str:
     """Format a datetime for a v2 ``filter`` condition (UTC, ISO 8601, millisecond precision)."""
     return value.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _v2_metadata_conditions(metadata: dict[str, Any] | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Split a metadata filter into v2 ``filter`` conditions and the rest, which only the client can compare.
+
+    The server stores metadata values as strings: text and booleans match by their string form,
+    numbers by value. Nested values and ``None`` have no server-side condition.
+    """
+    conditions: list[dict[str, Any]] = []
+    rest: dict[str, Any] = {}
+    for key, value in (metadata or {}).items():
+        if isinstance(value, (str, bool)):
+            text = value if isinstance(value, str) else json.dumps(value)
+            conditions.append({"type": "stringObject", "column": "metadata", "key": key, "operator": "=", "value": text})
+        elif isinstance(value, (int, float)):
+            conditions.append({"type": "numberObject", "column": "metadata", "key": key, "operator": "=", "value": value})
+        else:
+            rest[key] = value
+    return conditions, rest
 
 
 def _v2_request(
@@ -1073,7 +1098,7 @@ def _v2_trace_list_filters(
 def _list_traces_v2(
     method: Callable[..., Any],
     *,
-    limit: int,
+    limit: int | None,
     page: int,
     include_observations: bool,
     tags: list[str] | None,
@@ -1084,13 +1109,13 @@ def _list_traces_v2(
     metadata: dict[str, Any] | None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """List traces as root observations (one per trace) and rebuild the legacy trace shape."""
-    rows, next_cursor = _v2_page(
-        method,
-        page=page,
-        limit=limit,
-        fields=V2_TRACE_ROOT_FIELDS,
-        filters=_v2_trace_list_filters(from_timestamp=from_timestamp, name=name, user_id=user_id, session_id=session_id, tags=tags),
-    )
+    conditions, metadata_rest = _v2_metadata_conditions(metadata)
+    filters = _v2_trace_list_filters(from_timestamp=from_timestamp, name=name, user_id=user_id, session_id=session_id, tags=tags)
+    request: dict[str, Any] = {"fields": V2_TRACE_ROOT_FIELDS, "filters": filters + conditions}
+    if limit is None:
+        rows, next_cursor = _v2_collect(method, limit=V2_MAX_LIMIT, **request), None
+    else:
+        rows, next_cursor = _v2_page(method, page=page, limit=limit, **request)
     traces: list[dict[str, Any]] = []
     seen: set[Any] = set()
     for row in rows:
@@ -1101,10 +1126,10 @@ def _list_traces_v2(
 
     pagination: dict[str, Any] = {"next_page": page + 1 if next_cursor else None}
     if metadata:
-        traces = [trace for trace in traces if _metadata_matches(trace, metadata)]
+        traces = [trace for trace in traces if _metadata_matches(trace, metadata_rest)]
         pagination["filtered_count"] = len(traces)
     if include_observations:
-        for trace in traces:
+        for trace in traces if limit is not None else _observation_traces(traces):
             trace["observations"] = [
                 row
                 for row in _v2_collect(method, trace_id=trace["id"], limit=V2_MAX_LIMIT, fields=V2_FULL_FIELDS)
@@ -1113,10 +1138,22 @@ def _list_traces_v2(
     return traces, pagination
 
 
+def _observation_traces(traces: list[Any]) -> list[Any]:
+    """Return the newest traces, to read observations for; mark the others with how to read theirs."""
+    ordered = sorted(traces, key=lambda trace: _datetime_sort_key(trace.get("timestamp")), reverse=True)
+    for trace in ordered[SESSION_OBSERVATION_TRACES:]:
+        trace.pop("observations", None)
+        trace["observations_omitted"] = (
+            f"Observations are read only for the newest {SESSION_OBSERVATION_TRACES} traces. "
+            "Use fetch_trace with this trace id and include_observations=true."
+        )
+    return ordered[:SESSION_OBSERVATION_TRACES]
+
+
 def _list_traces(
     langfuse_client: Any,
     *,
-    limit: int,
+    limit: int | None,
     page: int,
     include_observations: bool,
     tags: list[str] | None,
@@ -1126,13 +1163,16 @@ def _list_traces(
     session_id: str | None,
     metadata: dict[str, Any] | None,
 ) -> tuple[list[Any], dict[str, Any]]:
-    """Fetch traces via Observations API v2, falling back to ``GET /traces`` where v2 is not served."""
+    """Fetch traces via Observations API v2, falling back to ``GET /traces`` where v2 is not served.
+
+    ``limit=None`` returns every matching trace, or raises at the request cap; ``page`` is then ignored.
+    """
     v2_method = _compat.get_observations_v2_method(langfuse_client)
     if v2_method is not None:
         try:
             return _list_traces_v2(
                 v2_method,
-                limit=limit or 50,
+                limit=None if limit is None else limit or 50,
                 page=page or 1,
                 include_observations=include_observations,
                 tags=tags,
@@ -1170,8 +1210,24 @@ def _list_traces(
 
     list_kwargs = {k: v for k, v in list_kwargs.items() if v is not None}
 
-    response = _legacy_route(langfuse_client, "trace.list")(**list_kwargs)
-    items, pagination = _extract_items_from_response(response)
+    list_method = _legacy_route(langfuse_client, "trace.list")
+    if limit is None:
+        items: list[Any] = []
+        pagination: dict[str, Any] = {}
+        for number in range(1, V2_SCAN_MAX_REQUESTS + 1):
+            page_items, page_info = _extract_items_from_response(list_method(**{**list_kwargs, "limit": LEGACY_MAX_LIMIT, "page": number}))
+            items.extend(_sdk_object_to_python(item) for item in page_items)
+            if _error_scan_next("page", page_info, number) is None:
+                break
+        else:
+            raise RuntimeError(
+                f"{ERR_V2_SCAN_LIMIT}: stopped after {V2_SCAN_MAX_REQUESTS} requests with more traces remaining. Narrow the query."
+            )
+        if include_observations:
+            _observation_traces(items)
+    else:
+        items, pagination = _extract_items_from_response(list_method(**list_kwargs))
+        pagination = {**pagination, "next_page": _error_scan_next("page", pagination, page or 1)}
 
     if metadata:
         items = [item for item in items if _metadata_matches(item, metadata)]
@@ -1202,6 +1258,28 @@ def _list_observations(
     """
     v2_method = _compat.get_observations_v2_method(langfuse_client)
     if v2_method is not None:
+        conditions, metadata_rest = _v2_metadata_conditions(metadata)
+        # The parent id has no documented filter column. No caller combines it with metadata.
+        query: dict[str, Any] = {"parent_observation_id": parent_observation_id}
+        if conditions:
+            columns = (("name", name), ("userId", user_id), ("type", obs_type), ("traceId", trace_id))
+            conditions += [{"type": "string", "column": column, "operator": "=", "value": value} for column, value in columns if value]
+            bounds = ((">=", from_start_time), ("<", to_start_time))
+            conditions += [
+                {"type": "datetime", "column": "startTime", "operator": operator, "value": _v2_timestamp(bound)}
+                for operator, bound in bounds
+                if bound
+            ]
+            query["filters"] = conditions
+        else:
+            query.update(
+                name=name,
+                user_id=user_id,
+                type=obs_type,
+                trace_id=trace_id,
+                from_start_time=from_start_time,
+                to_start_time=to_start_time,
+            )
         try:
             rows, next_cursor = _v2_page(
                 v2_method,
@@ -1209,13 +1287,7 @@ def _list_observations(
                 limit=limit or 50,
                 fields=V2_FULL_FIELDS,
                 expand_metadata=expand_metadata,
-                name=name,
-                user_id=user_id,
-                type=obs_type,
-                trace_id=trace_id,
-                parent_observation_id=parent_observation_id,
-                from_start_time=from_start_time,
-                to_start_time=to_start_time,
+                **query,
             )
         except Exception as exc:
             if not _route_missing(exc):
@@ -1225,7 +1297,7 @@ def _list_observations(
             v2_pagination: dict[str, Any] = {"next_page": (page or 1) + 1 if next_cursor else None}
             rows = [row for row in rows if not _is_virtual_trace_root(row)]
             if metadata:
-                rows = [row for row in rows if _metadata_matches(row, metadata)]
+                rows = [row for row in rows if _metadata_matches(row, metadata_rest)]
                 v2_pagination["filtered_count"] = len(rows)
             return rows, v2_pagination
 
@@ -1262,6 +1334,8 @@ def _list_observations(
 
     response = method(**list_kwargs)
     items, pagination = _extract_items_from_response(response)
+    if mode == "page":
+        pagination = {**pagination, "next_page": _error_scan_next(mode, pagination, page or 1)}
 
     if metadata:
         items = [item for item in items if _metadata_matches(item, metadata)]
@@ -1789,6 +1863,12 @@ def _get_trace(langfuse_client: Any, trace_id: str, include_observations: bool) 
         return trace_get(trace_id=trace_id)
 
 
+def _timestamp_range(traces: list[dict[str, Any]]) -> tuple[Any, Any]:
+    """Return the earliest and latest trace timestamps, or ``(None, None)`` when no trace has one."""
+    timestamps = sorted((trace["timestamp"] for trace in traces if trace.get("timestamp")), key=_datetime_sort_key)
+    return (timestamps[0], timestamps[-1]) if timestamps else (None, None)
+
+
 def _list_sessions_v2(method: Callable[..., Any], *, limit: int, page: int, from_timestamp: datetime) -> tuple[list[Any], dict[str, Any]]:
     """List sessions by grouping the window's root observations by ``sessionId``.
 
@@ -1959,7 +2039,12 @@ def truncate_large_strings(
 
         # Skip non-essential fields at highest truncation level
         if truncation_level >= 2 and len(remaining_fields) > 0:
-            result["_note"] = f"{len(remaining_fields)} non-essential fields omitted"
+            rows = [
+                f"{len(obj[key])} {key}"
+                for key in remaining_fields
+                if isinstance(obj[key], list) and obj[key] and isinstance(obj[key][0], dict)
+            ]
+            result["_note"] = f"{len(remaining_fields)} non-essential fields omitted" + (f", including {', '.join(rows)}" if rows else "")
             result_size += len("_note") + 2 + len(result["_note"])
         else:
             for key in remaining_fields:
@@ -2154,7 +2239,13 @@ def process_data_with_mode(
     mode = _ensure_output_mode(output_mode)
 
     if mode == OutputMode.COMPACT:
-        return process_compact_data(data), None
+        compact_data = process_compact_data(data)
+        if compact_data == data:
+            return compact_data, None
+        return compact_data, {
+            "truncated": "Compact output shortened or omitted some values. "
+            "Use output_mode='full_json_string' or 'full_json_file' for the complete data."
+        }
 
     if mode == OutputMode.FULL_JSON_STRING:
         return serialize_full_json_string(data), None
@@ -2573,7 +2664,8 @@ async def fetch_trace(
 
     Usage Tips:
         - For quick browsing: use include_observations=False with output_mode="compact"
-        - For full data but viewable in responses: use include_observations=True with output_mode="compact"
+        - For observations in a small result: use include_observations=True with output_mode="compact"; metadata.truncated tells you
+          when it dropped or shortened values
         - For complete data dumps: use include_observations=True with output_mode="full_json_file"
     """
     state = cast(MCPState, ctx.request_context.lifespan_context)
@@ -2778,7 +2870,7 @@ async def fetch_observation(
 
 
 def _list_route_decision_records(
-    state: "MCPState",
+    langfuse_client: Any,
     *,
     age: int,
     trace_id: str | None,
@@ -2809,7 +2901,7 @@ def _list_route_decision_records(
     )
     from_start_time = datetime.now(timezone.utc) - timedelta(minutes=age)
     observation_items, pagination = _list_observations(
-        state.langfuse_client,
+        langfuse_client,
         limit=limit,
         page=page,
         from_start_time=from_start_time,
@@ -2857,7 +2949,7 @@ async def find_route_decisions(
 
     try:
         decisions, pagination, metadata_filter = _list_route_decision_records(
-            state,
+            _resolve_client(state, ctx),
             age=age,
             trace_id=trace_id,
             decision_id=decision_id,
@@ -2920,20 +3012,26 @@ async def get_route_decision(
     normalized_decision_id = _normalize_field_default(decision_id)
 
     try:
-        decisions, _, metadata_filter = _list_route_decision_records(
-            state,
-            age=age,
-            trace_id=None,
-            decision_id=normalized_decision_id,
-            session_id=None,
-            router_name=None,
-            provider=None,
-            capability_id=None,
-            execution_type=None,
-            callable=None,
-            page=1,
-            limit=1,
-        )
+        # A v2 page can be empty while more pages exist, and the legacy route filters after paging.
+        for page in range(1, V2_PAGE_WALK_MAX + 1):
+            decisions, pagination, metadata_filter = _list_route_decision_records(
+                _resolve_client(state, ctx),
+                age=age,
+                trace_id=None,
+                decision_id=normalized_decision_id,
+                session_id=None,
+                router_name=None,
+                provider=None,
+                capability_id=None,
+                execution_type=None,
+                callable=None,
+                page=page,
+                limit=LEGACY_MAX_LIMIT,
+            )
+            if decisions or pagination.get("next_page") is None:
+                break
+        else:
+            raise RuntimeError(f"{ERR_V2_PAGE_LIMIT}: not found in {V2_PAGE_WALK_MAX} pages and more remain. Narrow age and retry.")
         result = decisions[0] if decisions else None
 
         mode = _ensure_output_mode(output_mode)
@@ -2979,7 +3077,7 @@ async def summarize_route_decisions(
 
     try:
         decisions, pagination, metadata_filter = _list_route_decision_records(
-            state,
+            _resolve_client(state, ctx),
             age=age,
             trace_id=trace_id,
             decision_id=None,
@@ -3079,7 +3177,7 @@ async def find_low_confidence_route_decisions(
 
     try:
         decisions, pagination, metadata_filter = _list_route_decision_records(
-            state,
+            _resolve_client(state, ctx),
             age=age,
             trace_id=trace_id,
             decision_id=None,
@@ -3244,16 +3342,17 @@ async def get_session_details(
 
     Usage Tips:
         - For quick browsing: use include_observations=False with output_mode="compact"
-        - For full data but viewable in responses: use include_observations=True with output_mode="compact"
+        - For observations in a small result: use include_observations=True with output_mode="compact"; metadata.truncated tells you
+          when it dropped or shortened values
         - For complete data dumps: use include_observations=True with output_mode="full_json_file"
     """
     state = cast(MCPState, ctx.request_context.lifespan_context)
 
     try:
         # Fetch traces with this session ID
-        trace_items, pagination = _list_traces(
+        trace_items, _ = _list_traces(
             _resolve_client(state, ctx),
-            limit=50,
+            limit=None,
             page=1,
             include_observations=include_observations,
             tags=None,
@@ -3289,13 +3388,15 @@ async def get_session_details(
                 logger.info(f"Fetching full observation details for {total_observations} observations across {len(raw_traces)} traces")
                 await _embed_observations_in_traces(_resolve_client(state, ctx), raw_traces)
 
+        first_timestamp, last_timestamp = _timestamp_range(raw_traces)
+
         # Create a session object with all traces that have this session ID
         session = {
             "id": session_id,
             "traces": raw_traces,
             "trace_count": len(raw_traces),
-            "first_timestamp": raw_traces[0].get("timestamp") if raw_traces else None,
-            "last_timestamp": raw_traces[-1].get("timestamp") if raw_traces else None,
+            "first_timestamp": first_timestamp,
+            "last_timestamp": last_timestamp,
             "user_id": raw_traces[0].get("user_id") if raw_traces else None,
             "found": True,
         }
@@ -3363,7 +3464,8 @@ async def get_user_sessions(
 
     Usage Tips:
         - For quick browsing: use include_observations=False with output_mode="compact"
-        - For full data but viewable in responses: use include_observations=True with output_mode="compact"
+        - For observations in a small result: use include_observations=True with output_mode="compact"; metadata.truncated tells you
+          when it dropped or shortened values
         - For complete data dumps: use include_observations=True with output_mode="full_json_file"
     """
     state = cast(MCPState, ctx.request_context.lifespan_context)
@@ -3377,9 +3479,9 @@ async def get_user_sessions(
         mode = _ensure_output_mode(output_mode)
 
         # Fetch traces for this user
-        trace_items, pagination = _list_traces(
+        trace_items, _ = _list_traces(
             _resolve_client(state, ctx),
-            limit=100,
+            limit=None,
             page=1,
             include_observations=include_observations,
             tags=None,
@@ -3411,26 +3513,17 @@ async def get_user_sessions(
                 sessions_dict[session_id] = {
                     "id": session_id,
                     "traces": [],
-                    "first_timestamp": None,
-                    "last_timestamp": None,
                     "user_id": user_id,
                 }
 
             # Add trace to this session
             sessions_dict[session_id]["traces"].append(trace)
 
-            # Update timestamps
-            trace_timestamp = trace.get("timestamp")
-            if trace_timestamp:
-                if not sessions_dict[session_id]["first_timestamp"] or trace_timestamp < sessions_dict[session_id]["first_timestamp"]:
-                    sessions_dict[session_id]["first_timestamp"] = trace_timestamp
-                if not sessions_dict[session_id]["last_timestamp"] or trace_timestamp > sessions_dict[session_id]["last_timestamp"]:
-                    sessions_dict[session_id]["last_timestamp"] = trace_timestamp
-
         # Convert to list and add trace counts
         sessions = list(sessions_dict.values())
         for session in sessions:
             session["trace_count"] = len(session["traces"])
+            session["first_timestamp"], session["last_timestamp"] = _timestamp_range(session["traces"])
 
         # Sort sessions by most recent last_timestamp
         sessions.sort(key=lambda x: _datetime_sort_key(x.get("last_timestamp")), reverse=True)
@@ -3450,10 +3543,6 @@ async def get_user_sessions(
             "file_path": None,
             "file_info": None,
         }
-        if pagination.get("next_page") is not None:
-            metadata_block["next_page"] = pagination["next_page"]
-        if pagination.get("total") is not None:
-            metadata_block["total"] = pagination["total"]
         if file_meta:
             metadata_block.update(file_meta)
 

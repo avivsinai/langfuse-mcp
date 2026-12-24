@@ -196,7 +196,7 @@ Get detailed session info by ID.
 | `include_observations` | bool | No | false | Add the full observation objects (omitted entirely when false) |
 | `output_mode` | string | No | "compact" | Output format |
 
-**Returns:** Session object with all traces.
+**Returns:** Session object with every trace of the session, `trace_count`, `first_timestamp`, and `last_timestamp`. With `include_observations=true`, only the newest 100 traces carry `observations`; `observations_omitted` marks the others; read those with `fetch_trace`.
 
 ---
 
@@ -212,7 +212,7 @@ Get all sessions for a user.
 | `include_observations` | bool | No | false | Add the full observation objects (omitted entirely when false) |
 | `output_mode` | string | No | "compact" | Output format |
 
-**Returns:** List of sessions for the user.
+**Returns:** Every session of the user in the time window, each with its traces from that window, `trace_count`, `first_timestamp`, and `last_timestamp`. With `include_observations=true`, only the newest 100 traces carry `observations`; `observations_omitted` marks the others; read those with `fetch_trace`.
 
 ---
 
@@ -715,9 +715,11 @@ Tools return responses in one of two formats depending on `output_mode`:
 }
 ```
 
+In `compact` mode, `metadata.truncated` appears when the output shortened or omitted values, such as the `observations` of a long trace list. Use `full_json_string` or `full_json_file` for the complete data.
+
 ### For `full_json_string` mode:
 
-Returns a **string** containing serialized JSON (not an object). Parse it if you need structured access.
+Returns a **string** containing serialized JSON (not an object). Parse it if you need structured access. It has no `metadata`, so no `next_page`: when a listing returns `limit` items, request the next `page` to check for more.
 
 ---
 
