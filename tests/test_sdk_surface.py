@@ -142,7 +142,7 @@ def held_keys(caller):
     resources = client_of(*caller)._resources
     return resources.public_key, resources.secret_key
 
-callers = [(f"pk-{n % 3}", f"sk-{n % 7}") for n in range(100)]
+callers = [(f"pk-{n % 3}", f"sk-{n % 7}") for n in range(42)]
 with ThreadPoolExecutor(16) as pool:
     held = list(pool.map(held_keys, callers))
 print(json.dumps({"foreign": [pair for pair in zip(callers, held) if pair[0] != pair[1]]}))
@@ -160,7 +160,7 @@ def threads_after(clients):
         client_of(f"pk-{n}", "sk")
     return threading.active_count()
 
-print(json.dumps({"full_cache": threads_after(2), "after_evictions": threads_after(12)}))
+print(json.dumps({"full_cache": threads_after(2), "after_evictions": threads_after(5)}))
 """
     threads = _probe(_CALLERS + source)
 

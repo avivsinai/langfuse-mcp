@@ -11,12 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GitHub Actions `Release request` workflow (`workflow_dispatch` version `X.Y.Z`) prepares `release/vX.Y.Z` and opens the `chore(release): vX.Y.Z` PR with squash auto-merge, so a release no longer requires running `scripts/release.sh` locally.
 
 ### Deprecated
-- `--cache-size` is deprecated. It has no effect, because it set the size of caches that nothing read; they are removed.
+- `--cache-size` is deprecated. It has no effect, because it set the size of caches that nothing read. The caches are removed, and so is the `cache_size` argument of `app_factory`.
 
 ### Fixed
 - **Security**: on the shared HTTP server, a caller who sent a known public key with a wrong secret key read that project, because the SDK keeps one client per public key and ignores the secret key of later callers. Each public and secret key pair now has its own client, so Langfuse rejects the wrong secret key. This also covers the public key of the server's startup credentials.
 - One slow Langfuse call no longer blocks the other tool calls. Up to 40 calls run at the same time; more calls wait. They ran one at a time, also for different projects on the shared HTTP server.
 - The shared HTTP server closes a project client completely when it drops it from its cache of 32. Each dropped client left a thread behind, and with SDK 4 a project that came back after it was dropped could block the server forever.
+- `full_json_file` never overwrites a file. If two calls save under the same name in the same microsecond, the second reports that its file was not saved.
 - `fetch_traces`, `get_session_details` and `get_user_sessions` with `include_observations` read the observations of 50 traces with one listing. They sent one request per trace.
 - `list_datasets`, `list_dataset_items`, `list_prompts`, `list_annotation_queues`, and `list_annotation_queue_items` return the number of matching items in `metadata.total`. It was always `null` with the real SDK, so nothing showed that more pages exist.
 - A failed tool call tells the client why: the server's own errors arrive with their text and `ERR_LANGFUSE_*` code instead of only `Error executing tool <name>`, which is all MCP SDK 2 sends for exceptions that are not a `ToolError`. A failed Langfuse API request reports only its HTTP status, never the response headers or body.
