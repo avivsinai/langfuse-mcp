@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Security**: on the shared HTTP server, a caller who sent a known public key with a wrong secret key read that project, because the SDK keeps one client per public key and ignores the secret key of later callers. Each public and secret key pair now has its own client, so Langfuse rejects the wrong secret key. This also covers the public key of the server's startup credentials.
+- One slow Langfuse call no longer blocks the other tool calls. Up to 40 calls run at the same time; more calls wait. They ran one at a time, also for different projects on the shared HTTP server.
+- The shared HTTP server closes a project client completely when it drops it from its cache of 32. Each dropped client left a thread behind, and with SDK 4 a project that came back after it was dropped could block the server forever.
 - `list_datasets`, `list_dataset_items`, `list_prompts`, `list_annotation_queues`, and `list_annotation_queue_items` return the number of matching items in `metadata.total`. It was always `null` with the real SDK, so nothing showed that more pages exist.
 - A failed tool call tells the client why: the server's own errors arrive with their text and `ERR_LANGFUSE_*` code instead of only `Error executing tool <name>`, which is all MCP SDK 2 sends for exceptions that are not a `ToolError`. A failed Langfuse API request reports only its HTTP status, never the response headers or body.
 - `find_route_decisions`, `get_route_decision`, `summarize_route_decisions`, and `find_low_confidence_route_decisions` read the project of the caller's `Authorization` header. They always used the server's startup credentials.

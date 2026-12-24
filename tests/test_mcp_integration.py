@@ -186,7 +186,7 @@ async def test_tool_errors_reach_client_without_upstream_response(tmp_path):
 @pytest.mark.asyncio
 async def test_http_caller_reads_only_the_project_of_its_own_credentials(tmp_path):
     """The SDK shares one client per public key, so a wrong secret must not read with the right one."""
-    projects = {"dummy_public_key:dummy_secret_key": "startup", "pk-a:sk-a": "a"}
+    projects = {"dummy_public_key:dummy_secret_key": "startup", "pk-a:sk-a": "a", "pk-b:sk-b": "b"}
 
     class Upstream(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -228,6 +228,7 @@ async def test_http_caller_reads_only_the_project_of_its_own_credentials(tmp_pat
             except ConnectionRefusedError:
                 await asyncio.sleep(0.05)
         results = {who: await read_as(who) for who in ("pk-a:sk-a", "pk-a:wrong", "dummy_public_key:wrong")}
+        parallel = await asyncio.gather(*(read_as(f"pk-{project}:sk-{project}") for project in "abab"))
     finally:
         server.terminate()
         server.wait()
@@ -238,3 +239,4 @@ async def test_http_caller_reads_only_the_project_of_its_own_credentials(tmp_pat
     for who in ("pk-a:wrong", "dummy_public_key:wrong"):
         assert results[who].is_error, f"{who} read {results[who].content[0].text}"
         assert "HTTP status 401" in results[who].content[0].text
+    assert [json.loads(result.content[0].text)["data"]["project_id"] for result in parallel] == ["a", "b", "a", "b"]

@@ -40,6 +40,16 @@ def forget_sdk_client(public_key: str) -> None:
     LangfuseResourceManager._instances.pop(public_key, None)
 
 
+def close_sdk_client(client: Any) -> None:
+    """Stop everything ``client`` runs in the background; its HTTP client stays open for a call still in progress.
+
+    The SDK's ``shutdown`` leaves the thread that refreshes the prompt cache running.
+    """
+    client.flush()
+    client.shutdown()
+    client._resources.prompt_cache._task_manager.shutdown()
+
+
 def resolve_request_model(category: str, module: str, name: str) -> Any:
     """Import a request-model class from either v4 or v3 paths.
 
