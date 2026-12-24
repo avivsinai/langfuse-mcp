@@ -4120,8 +4120,8 @@ async def list_prompts(
                     "versions": p.get("versions", []),
                     "labels": p.get("labels", []),
                     "tags": p.get("tags", []),
-                    "lastUpdatedAt": p.get("lastUpdatedAt") or p.get("updatedAt"),
-                    "lastConfig": p.get("lastConfig") or p.get("config"),
+                    "lastUpdatedAt": p.get("lastUpdatedAt") or p.get("last_updated_at") or p.get("updatedAt"),
+                    "lastConfig": p.get("lastConfig") or p.get("last_config") or p.get("config"),
                 }
             )
 

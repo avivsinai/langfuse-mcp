@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -102,3 +104,24 @@ def test_list_prompts_called_directly_never_leaks_fieldinfo(state):
     assert sent_kwargs == {"page": 1, "limit": 50}
     for value in sent_kwargs.values():
         assert type(value).__name__ != "FieldInfo"
+
+
+def test_list_prompts_returns_update_time_and_config_from_sdk_response(state, monkeypatch):
+    """SDK models name these fields ``last_updated_at`` and ``last_config``."""
+    from langfuse_mcp.__main__ import list_prompts
+
+    prompt = SimpleNamespace(
+        name="greeting",
+        type="text",
+        versions=[1, 2],
+        labels=["production"],
+        tags=[],
+        last_updated_at=datetime(2026, 12, 1, 10, tzinfo=timezone.utc),
+        last_config={"temperature": 0.2},
+    )
+    monkeypatch.setattr(state.langfuse_client.api.prompts, "list", lambda **_: SimpleNamespace(data=[prompt], meta=None))
+
+    listed = asyncio.run(list_prompts(FakeContext(state)))["data"][0]
+
+    assert listed["lastUpdatedAt"] == "2026-12-01T10:00:00+00:00"
+    assert listed["lastConfig"] == {"temperature": 0.2}

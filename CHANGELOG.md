@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - A failed tool call tells the client why: the server's own errors arrive with their text and `ERR_LANGFUSE_*` code instead of only `Error executing tool <name>`, which is all MCP SDK 2 sends for exceptions that are not a `ToolError`. A failed Langfuse API request reports only its HTTP status, never the response headers or body.
 - The error for a malformed `Authorization` header no longer repeats the header value, which can be the secret key when the `Basic` scheme is missing.
+- `list_prompts` returns `lastUpdatedAt` and `lastConfig`. Both were always `null` with the real SDK, whose models name them `last_updated_at` and `last_config`.
 
 ## [0.14.0] - 2026-10-25
 ### Changed
