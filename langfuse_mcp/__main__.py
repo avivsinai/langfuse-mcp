@@ -793,6 +793,19 @@ def _normalize_observation_envelope(obs: Any) -> Any:
     return obs
 
 
+def _pagination_from_meta(meta: Any) -> dict[str, Any]:
+    """Convert a list response's ``meta`` to a dict that carries the item count as ``total``.
+
+    The Langfuse API names the count ``totalItems``, which the SDK models expose as ``total_items``.
+    """
+    pagination = _sdk_object_to_python(meta)
+    if not isinstance(pagination, dict):
+        return {}
+    if pagination.get("total") is None:
+        pagination["total"] = pagination.get("total_items", pagination.get("totalItems"))
+    return pagination
+
+
 def _extract_items_from_response(response: Any) -> tuple[list[Any], dict[str, Any]]:
     """Normalize Langfuse SDK list responses into items and pagination metadata."""
     if response is None:
@@ -800,8 +813,7 @@ def _extract_items_from_response(response: Any) -> tuple[list[Any], dict[str, An
 
     if isinstance(response, dict):
         items = response.get("items") or response.get("data") or []
-        pagination = response.get("meta") or {}
-        return list(items), pagination
+        return list(items), _pagination_from_meta(response.get("meta"))
 
     if hasattr(response, "items"):
         items = getattr(response, "items")
@@ -812,9 +824,7 @@ def _extract_items_from_response(response: Any) -> tuple[list[Any], dict[str, An
         return list(items), pagination
 
     if hasattr(response, "data"):
-        meta = getattr(response, "meta", None)
-        pagination = _sdk_object_to_python(meta) if meta is not None else {}
-        return list(response.data), pagination if isinstance(pagination, dict) else {}
+        return list(response.data), _pagination_from_meta(getattr(response, "meta", None))
 
     if isinstance(response, list):
         return response, {}
@@ -4229,8 +4239,9 @@ async def list_prompts(
                     "versions": p.get("versions", []),
                     "labels": p.get("labels", []),
                     "tags": p.get("tags", []),
-                    "lastUpdatedAt": p.get("lastUpdatedAt") or p.get("updatedAt"),
-                    "lastConfig": p.get("lastConfig") or p.get("config"),
+                    "lastUpdatedAt": p.get("lastUpdatedAt") or p.get("last_updated_at") or p.get("updatedAt"),
+                    # An empty config is a value of its own, so only None falls through
+                    "lastConfig": next((p[key] for key in ("lastConfig", "last_config", "config") if p.get(key) is not None), None),
                 }
             )
 
@@ -5960,7 +5971,7 @@ async def list_scores_v2(
                 "page": page,
                 "limit": limit,
                 "item_count": len(scores),
-                "total": pagination.get("total", pagination.get("total_items")),
+                "total": pagination.get("total"),
             },
         }
     except Exception as e:
