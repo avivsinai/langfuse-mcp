@@ -28,6 +28,18 @@ from typing import Any, Literal
 ObservationListMode = Literal["page", "cursor"]
 
 
+def forget_sdk_client(public_key: str) -> None:
+    """Make the next ``Langfuse(public_key=...)`` use its own secret key.
+
+    The SDK keeps one set of API clients per public key for the whole process and returns it
+    whatever secret key the caller passes. Without this, a wrong secret reads the project with
+    the right secret that somebody else sent before. Existing clients keep their own set.
+    """
+    from langfuse._client.resource_manager import LangfuseResourceManager
+
+    LangfuseResourceManager._instances.pop(public_key, None)
+
+
 def resolve_request_model(category: str, module: str, name: str) -> Any:
     """Import a request-model class from either v4 or v3 paths.
 

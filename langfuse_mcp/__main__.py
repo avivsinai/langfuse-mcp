@@ -2388,6 +2388,26 @@ def _parse_basic_auth(header: str) -> tuple[str, str]:
     return public_key, secret_key
 
 
+def _create_client(public_key: str, secret_key: str, host: str, timeout: int) -> Langfuse:
+    """Create a client that sends exactly these credentials and records no traces of its own."""
+    init_params = inspect.signature(Langfuse.__init__).parameters
+    langfuse_kwargs: dict[str, Any] = {
+        "public_key": public_key,
+        "secret_key": secret_key,
+        "host": host,
+        "debug": False,
+        # Disable background batching: clients must not accumulate events between MCP tool calls.
+        "flush_at": 0,
+        "flush_interval": None,
+    }
+    if "timeout" in init_params:
+        langfuse_kwargs["timeout"] = timeout
+    if "tracing_enabled" in init_params:
+        langfuse_kwargs["tracing_enabled"] = False
+    _compat.forget_sdk_client(public_key)
+    return Langfuse(**langfuse_kwargs)
+
+
 def _resolve_client(state: "MCPState", ctx: Context) -> Langfuse:
     """Resolve a Langfuse client from an HTTP Authorization header or fall back to the default.
 
@@ -2404,23 +2424,8 @@ def _resolve_client(state: "MCPState", ctx: Context) -> Langfuse:
             public_key, secret_key = _parse_basic_auth(auth_header)
             cache_key = (public_key, secret_key)
             if cache_key not in state.project_clients:
-                init_params = inspect.signature(Langfuse.__init__).parameters
-                langfuse_kwargs: dict[str, Any] = {
-                    "public_key": public_key,
-                    "secret_key": secret_key,
-                    "host": state.host,
-                    "debug": False,
-                    # Disable background batching: per-request clients must not hold
-                    # background threads or accumulate events between MCP tool calls.
-                    "flush_at": 0,
-                    "flush_interval": None,
-                }
-                if "timeout" in init_params:
-                    langfuse_kwargs["timeout"] = state.timeout
-                if "tracing_enabled" in init_params:
-                    langfuse_kwargs["tracing_enabled"] = False
                 logger.info("Creating Langfuse client for public_key=%s…", public_key[:8])
-                state.project_clients[cache_key] = Langfuse(**langfuse_kwargs)
+                state.project_clients[cache_key] = _create_client(public_key, secret_key, state.host, state.timeout)
             return state.project_clients[cache_key]
     if state.langfuse_client is None:
         raise ValueError(
@@ -6378,22 +6383,7 @@ def app_factory(
 
     @asynccontextmanager
     async def lifespan(server: MCPServer) -> AsyncIterator[MCPState]:
-        default_client: Langfuse | None = None
-        if public_key and secret_key:
-            init_params = inspect.signature(Langfuse.__init__).parameters
-            langfuse_kwargs: dict[str, Any] = {
-                "public_key": public_key,
-                "secret_key": secret_key,
-                "host": host,
-                "debug": False,
-                "flush_at": 0,
-                "flush_interval": None,
-            }
-            if "timeout" in init_params:
-                langfuse_kwargs["timeout"] = timeout
-            if "tracing_enabled" in init_params:
-                langfuse_kwargs["tracing_enabled"] = False
-            default_client = Langfuse(**langfuse_kwargs)
+        default_client = _create_client(public_key, secret_key, host, timeout) if public_key and secret_key else None
 
         state = MCPState(
             langfuse_client=default_client,

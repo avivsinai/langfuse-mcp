@@ -1,13 +1,17 @@
 """Integration tests for langfuse-mcp package using MCP client."""
 
 import asyncio
+import base64
 import json
 import logging
+import socket
+import subprocess
 import sys
 import threading
 from contextlib import asynccontextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
+import httpx
 import pytest
 
 # Skip the entire module if the `mcp` package is not available. This keeps the
@@ -17,6 +21,7 @@ pytest.importorskip("mcp")
 
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.client.streamable_http import streamable_http_client
 
 # Configure logging to console only
 logging.basicConfig(level=logging.INFO)
@@ -176,3 +181,60 @@ async def test_tool_errors_reach_client_without_upstream_response(tmp_path):
     assert api_error.is_error
     assert "marker" not in api_error.content[0].text
     assert api_error.content[0].text == "Error executing tool fetch_observation: Langfuse API request failed with HTTP status 401"
+
+
+@pytest.mark.asyncio
+async def test_http_caller_reads_only_the_project_of_its_own_credentials(tmp_path):
+    """The SDK shares one client per public key, so a wrong secret must not read with the right one."""
+    projects = {"dummy_public_key:dummy_secret_key": "startup", "pk-a:sk-a": "a"}
+
+    class Upstream(BaseHTTPRequestHandler):
+        def do_GET(self):
+            credentials = base64.b64decode(self.headers["Authorization"].split()[1]).decode()
+            project = projects.get(credentials)
+            row = {"id": "obs", "projectId": project, "type": "SPAN", "startTime": "2026-01-01T00:00:00Z"}
+            body = json.dumps({"data": [row], "meta": {}} if project else {}).encode()
+            self.send_response(200 if project else 401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    params = _dummy_langfuse_server_params(host=f"http://127.0.0.1:{upstream.server_port}")
+    server = subprocess.Popen(
+        [params.command, *params.args, "--transport", "streamable-http", "--port", str(port)],
+        env={"LANGFUSE_MCP_LOG_FILE": str(tmp_path / "server.log")},
+    )
+
+    async def read_as(credentials):
+        headers = {"Authorization": "Basic " + base64.b64encode(credentials.encode()).decode()}
+        async with httpx.AsyncClient(headers=headers) as http_client:
+            async with Client(streamable_http_client(f"http://127.0.0.1:{port}/mcp", http_client=http_client)) as client:
+                return await client.call_tool("fetch_observation", {"observation_id": "obs"})
+
+    try:
+        while server.poll() is None:
+            try:
+                socket.create_connection(("127.0.0.1", port)).close()
+                break
+            except ConnectionRefusedError:
+                await asyncio.sleep(0.05)
+        results = {who: await read_as(who) for who in ("pk-a:sk-a", "pk-a:wrong", "dummy_public_key:wrong")}
+    finally:
+        server.terminate()
+        server.wait()
+        upstream.shutdown()
+        upstream.server_close()
+
+    assert json.loads(results["pk-a:sk-a"].content[0].text)["data"]["project_id"] == "a"
+    for who in ("pk-a:wrong", "dummy_public_key:wrong"):
+        assert results[who].is_error, f"{who} read {results[who].content[0].text}"
+        assert "HTTP status 401" in results[who].content[0].text
