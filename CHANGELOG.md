@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - GitHub Actions `Release request` workflow (`workflow_dispatch` version `X.Y.Z`) prepares `release/vX.Y.Z` and opens the `chore(release): vX.Y.Z` PR with squash auto-merge, so a release no longer requires running `scripts/release.sh` locally.
 
+### Fixed
+- A failed tool call tells the client why: the server's own errors arrive with their text and `ERR_LANGFUSE_*` code instead of only `Error executing tool <name>`, which is all MCP SDK 2 sends for exceptions that are not a `ToolError`. A failed Langfuse API request reports only its HTTP status, never the response headers or body.
+- The error for a malformed `Authorization` header no longer repeats the header value, which can be the secret key when the `Basic` scheme is missing.
+
 ## [0.14.0] - 2026-10-25
 ### Changed
 - **BREAKING**: Require `langfuse>=4.13.1,<6.0.0` (was `>=3.11.2,<5.0.0`). The 0.12.0 upgrade notes already asked for 4.13.1, which has every replacement API this server uses after Langfuse Cloud's 2026-11-16 removals (Observations v2, Scores v3, experiments). Langfuse SDK 3 is no longer supported. CI tests the floor (langfuse 4.13.1 on Python 3.10).

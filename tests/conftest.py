@@ -40,12 +40,16 @@ def patch_dependencies(monkeypatch: pytest.MonkeyPatch):
     mcpserver_mod.Context = Context
     mcpserver_mod.MCPServer = MCPServer
 
+    exceptions_mod = types.ModuleType("mcp.server.mcpserver.exceptions")
+    exceptions_mod.ToolError = type("ToolError", (Exception,), {})
+
     mcp_mod = types.ModuleType("mcp")
     server_pkg = types.ModuleType("mcp.server")
 
     sys.modules.setdefault("mcp", mcp_mod)
     sys.modules.setdefault("mcp.server", server_pkg)
     sys.modules.setdefault("mcp.server.mcpserver", mcpserver_mod)
+    sys.modules.setdefault("mcp.server.mcpserver.exceptions", exceptions_mod)
 
     # `cachetools` is a declared project dependency: no stub needed.  Installing a
     # plain-dict stub here would silently disable maxsize enforcement and break the
@@ -58,5 +62,5 @@ def patch_dependencies(monkeypatch: pytest.MonkeyPatch):
     yield
 
     # Cleanup modules inserted during the test session
-    for name in ["mcp.server.mcpserver", "mcp.server", "mcp", "langfuse"]:
+    for name in ["mcp.server.mcpserver.exceptions", "mcp.server.mcpserver", "mcp.server", "mcp", "langfuse"]:
         sys.modules.pop(name, None)

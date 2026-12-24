@@ -4,7 +4,9 @@ import asyncio
 import json
 import logging
 import sys
+import threading
 from contextlib import asynccontextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
@@ -46,7 +48,7 @@ async def graceful_mcp_client(server_params):
         raise
 
 
-def _dummy_langfuse_server_params():
+def _dummy_langfuse_server_params(host="https://cloud.langfuse.com", env=None):
     """Build server parameters for a local langfuse-mcp stdio process."""
     return StdioServerParameters(
         command=sys.executable,
@@ -58,8 +60,9 @@ def _dummy_langfuse_server_params():
             "--secret-key",
             "dummy_secret_key",
             "--host",
-            "https://cloud.langfuse.com",
+            host,
         ],
+        env=env,
     )
 
 
@@ -134,3 +137,42 @@ async def test_get_data_schema():
 async def test_get_metrics_schema_over_mcp():
     """Test the get_metrics_schema tool over the MCP stdio transport."""
     await run_get_metrics_schema_test()
+
+
+@pytest.mark.asyncio
+async def test_tool_errors_reach_client_without_upstream_response(tmp_path):
+    """The client reads the server's own reason, and only the HTTP status of a failed Langfuse request."""
+
+    class Unauthorized(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"message": "marker-body"}'
+            self.send_response(401)
+            self.send_header("X-Upstream", "marker-header")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    upstream = HTTPServer(("127.0.0.1", 0), Unauthorized)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    params = _dummy_langfuse_server_params(
+        host=f"http://127.0.0.1:{upstream.server_port}",
+        env={"LANGFUSE_MCP_LOG_FILE": str(tmp_path / "server.log")},
+    )
+    try:
+        async with graceful_mcp_client(params) as client:
+            own_error = await client.call_tool("fetch_traces", {"age": 60, "page": 99})
+            api_error = await client.call_tool("fetch_observation", {"observation_id": "obs"})
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+
+    assert own_error.is_error
+    assert "ERR_LANGFUSE_V2_PAGE_LIMIT" in own_error.content[0].text
+    assert "Narrow the filters or raise limit" in own_error.content[0].text
+    assert api_error.is_error
+    assert "marker" not in api_error.content[0].text
+    assert api_error.content[0].text == "Error executing tool fetch_observation: Langfuse API request failed with HTTP status 401"

@@ -327,6 +327,7 @@ class TestParseBasicAuth:
         secret = "super-secret-value-abc123"
         cases = [
             f"Bearer {self._encode(f'pk:{secret}')}",  # wrong scheme
+            secret,  # no scheme, so the credential itself is parsed as one
         ]
         for header in cases:
             with pytest.raises(ValueError) as exc_info:
