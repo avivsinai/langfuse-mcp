@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GitHub Actions `Release request` workflow (`workflow_dispatch` version `X.Y.Z`) prepares `release/vX.Y.Z` and opens the `chore(release): vX.Y.Z` PR with squash auto-merge, so a release no longer requires running `scripts/release.sh` locally.
 
 ### Fixed
+- `list_datasets`, `list_dataset_items`, `list_prompts`, `list_annotation_queues`, and `list_annotation_queue_items` return the number of matching items in `metadata.total`. It was always `null` with the real SDK, so nothing showed that more pages exist.
 - A failed tool call tells the client why: the server's own errors arrive with their text and `ERR_LANGFUSE_*` code instead of only `Error executing tool <name>`, which is all MCP SDK 2 sends for exceptions that are not a `ToolError`. A failed Langfuse API request reports only its HTTP status, never the response headers or body.
 - The error for a malformed `Authorization` header no longer repeats the header value, which can be the secret key when the `Basic` scheme is missing.
 - `list_prompts` returns `lastUpdatedAt` and `lastConfig`. Both were always `null` with the real SDK, whose models name them `last_updated_at` and `last_config`.
