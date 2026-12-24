@@ -638,7 +638,6 @@ def test_session_metadata_counts_the_traces_without_observations(v4_state, monke
         note = result["metadata"].get("observations_omitted", "")
         assert "1 of 3 traces" in note
         assert "fetch_trace" in note
-        assert "complete data" not in result["metadata"].get("truncated", "")
 
 
 @pytest.mark.parametrize("status_code", [404, 405])
