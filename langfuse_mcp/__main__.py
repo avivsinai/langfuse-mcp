@@ -29,6 +29,7 @@ from typing import Annotated, Any, Literal, cast
 from cachetools import LRUCache
 from langfuse import Langfuse
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import AfterValidator, BaseModel, Field
 
 from langfuse_mcp import _compat
@@ -2252,7 +2253,7 @@ def _parse_basic_auth(header: str) -> tuple[str, str]:
     """
     scheme, _, credentials = header.partition(" ")
     if scheme.lower() != "basic":
-        raise ValueError(f"Unsupported Authorization scheme '{scheme}'; expected 'Basic'.")
+        raise ValueError("Unsupported Authorization scheme; expected 'Basic'.")
     if not credentials.strip():
         raise ValueError("Authorization header is missing credentials.")
     try:
@@ -6200,6 +6201,29 @@ scores: id, traceId, userId, sessionId, observationId
 """
 
 
+def _report_tool_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Re-raise this server's own errors as ``ToolError``, the only type whose text the MCP SDK sends to the client.
+
+    The builtin types match exactly because subclasses can carry upstream data: a pydantic
+    ``ValidationError`` is a ``ValueError`` that quotes the response. The text of an SDK
+    ``ApiError`` holds the response headers and body, so only its HTTP status is sent.
+    """
+
+    @functools.wraps(fn)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return await fn(*args, **kwargs)
+        except Exception as exc:
+            if type(exc) in (ValueError, TypeError, LookupError, RuntimeError, ErrorScanLimitError, LegacyRouteUnavailableError):
+                raise ToolError(str(exc)) from exc
+            status = getattr(exc, "status_code", None)
+            if status is not None:
+                raise ToolError(f"Langfuse API request failed with HTTP status {status}") from exc
+            raise
+
+    return wrapper
+
+
 def app_factory(
     public_key: str | None,
     secret_key: str | None,
@@ -6345,7 +6369,7 @@ def app_factory(
                     if read_only and tool_name in WRITE_TOOLS:
                         skipped_write.append(tool_name)
                         continue
-                    mcp.tool()(_bind_default_output_mode(tool_funcs[tool_name], default_output_mode))
+                    mcp.tool()(_report_tool_errors(_bind_default_output_mode(tool_funcs[tool_name], default_output_mode)))
                     registered.append(tool_name)
 
     if read_only and skipped_write:
