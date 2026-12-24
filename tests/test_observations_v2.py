@@ -562,6 +562,29 @@ def test_get_session_details_covers_the_whole_session_on_the_legacy_route(tmp_pa
     assert (session["first_timestamp"], session["last_timestamp"]) == (rows[-1]["timestamp"], rows[0]["timestamp"])
 
 
+def test_get_session_details_counts_a_trace_once_when_legacy_pages_shift(tmp_path):
+    """A trace that arrives between two page requests moves the last row of page 1 to page 2."""
+    from langfuse_mcp.__main__ import MCPState, get_session_details
+
+    client = FakeLangfuse()
+    rows = [
+        {"id": f"t_{number}", "session_id": "s_long", "timestamp": (T0 - timedelta(minutes=number)).isoformat()} for number in range(120)
+    ]
+
+    def list_traces(*, page=None, limit=None, **kwargs):
+        start = (page - 1) * limit
+        response = {"data": rows[start : start + limit], "meta": {"page": page, "total_pages": 2}}
+        rows.insert(0, {**rows[0], "id": f"t_new_{page}"})
+        return response
+
+    client.api.trace.list = list_traces
+    state = MCPState(langfuse_client=client, dump_dir=str(tmp_path))
+
+    session = asyncio.run(get_session_details(FakeContext(state), session_id="s_long"))["data"]
+
+    assert session["trace_count"] == 120
+
+
 def test_get_user_sessions_covers_every_trace_in_the_window(v4_state):
     """Sessions behind the user's newest 100 traces appear, and compact rows keep their count and time range."""
     from langfuse_mcp.__main__ import get_user_sessions
@@ -594,6 +617,28 @@ def test_session_traces_past_the_observation_limit_say_how_to_read_them(v4_state
     assert len(newest["observations"]) == len(middle["observations"]) == 2
     assert "observations" not in oldest
     assert "fetch_trace" in oldest["observations_omitted"]
+
+
+@pytest.mark.parametrize("output_mode", ["compact", "full_json_file"])
+def test_session_metadata_counts_the_traces_without_observations(v4_state, monkeypatch, output_mode):
+    """Compaction drops the per-trace markers and no output mode holds the unread observations, so metadata says it."""
+    from langfuse_mcp import __main__ as server
+
+    monkeypatch.setattr(server, "SESSION_OBSERVATION_TRACES", 2, raising=False)
+    client = v4_state.langfuse_client
+    for number in range(3):
+        _add_trace(client, f"t_{number}", minutes=-number, session_id="s_x")
+    _add_trace(client, "t_no_session", minutes=-3, session_id=None)
+
+    options = {"include_observations": True, "output_mode": output_mode}
+    details = asyncio.run(server.get_session_details(FakeContext(v4_state), session_id="s_x", **options))
+    sessions = asyncio.run(server.get_user_sessions(FakeContext(v4_state), user_id="user_a", age=1440, **options))
+
+    for result in (details, sessions):
+        note = result["metadata"].get("observations_omitted", "")
+        assert "1 of 3 traces" in note
+        assert "fetch_trace" in note
+        assert "complete data" not in result["metadata"].get("truncated", "")
 
 
 @pytest.mark.parametrize("status_code", [404, 405])

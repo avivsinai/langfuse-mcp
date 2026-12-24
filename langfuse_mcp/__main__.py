@@ -1150,6 +1150,20 @@ def _observation_traces(traces: list[Any]) -> list[Any]:
     return ordered[:SESSION_OBSERVATION_TRACES]
 
 
+def _observations_omitted_metadata(traces: list[Any]) -> dict[str, Any]:
+    """Return the metadata entry that counts the traces ``_observation_traces`` marked, or nothing when none is marked."""
+    omitted = sum("observations_omitted" in trace for trace in traces)
+    if not omitted:
+        return {}
+    return {
+        "observations_omitted": (
+            f"{omitted} of {len(traces)} traces have no observations here in any output mode, saved file included: "
+            f"observations are read only for the newest {SESSION_OBSERVATION_TRACES} traces. "
+            "For each older trace, use fetch_trace with its id and include_observations=true."
+        )
+    }
+
+
 def _list_traces(
     langfuse_client: Any,
     *,
@@ -1212,17 +1226,19 @@ def _list_traces(
 
     list_method = _legacy_route(langfuse_client, "trace.list")
     if limit is None:
-        items: list[Any] = []
+        by_id: dict[Any, Any] = {}
         pagination: dict[str, Any] = {}
         for number in range(1, V2_SCAN_MAX_REQUESTS + 1):
             page_items, page_info = _extract_items_from_response(list_method(**{**list_kwargs, "limit": LEGACY_MAX_LIMIT, "page": number}))
-            items.extend(_sdk_object_to_python(item) for item in page_items)
+            for item in map(_sdk_object_to_python, page_items):
+                by_id.setdefault(item.get("id"), item)  # A new trace shifts the pages and repeats a row.
             if _error_scan_next("page", page_info, number) is None:
                 break
         else:
             raise RuntimeError(
                 f"{ERR_V2_SCAN_LIMIT}: stopped after {V2_SCAN_MAX_REQUESTS} requests with more traces remaining. Narrow the query."
             )
+        items = list(by_id.values())
         if include_observations:
             _observation_traces(items)
     else:
@@ -2245,7 +2261,7 @@ def process_data_with_mode(
             return compact_data, None
         return compact_data, {
             "truncated": "Compact output shortened or omitted some values. "
-            "Use output_mode='full_json_string' or 'full_json_file' for the complete data."
+            "Use output_mode='full_json_string' or 'full_json_file' to get them in full."
         }
 
     if mode == OutputMode.FULL_JSON_STRING:
@@ -3311,8 +3327,8 @@ async def get_session_details(
         description=(
             "If True, fetch and include the full observation objects instead of just IDs. "
             "Use this when you need access to system prompts, model parameters, or other details stored "
-            "within observations. Significantly increases response time but provides complete data. "
-            "Pairs well with output_mode='full_json_file' for complete dumps."
+            "within observations. Significantly increases response time. Covers only the newest "
+            f"{SESSION_OBSERVATION_TRACES} traces; metadata.observations_omitted counts the others, which fetch_trace reads."
         ),
     ),
     output_mode: OUTPUT_MODE_LITERAL = Field(
@@ -3332,7 +3348,7 @@ async def get_session_details(
         session_id: The ID of the session to retrieve (unique identifier string)
         include_observations: If True, fetch and include the full observation objects instead of just IDs.
             Use this when you need access to system prompts, model parameters, or other details stored
-            within observations. Significantly increases response time but provides complete data.
+            within observations. Significantly increases response time.
         output_mode: Controls the output format and detail level
 
     Returns:
@@ -3345,7 +3361,8 @@ async def get_session_details(
         - For quick browsing: use include_observations=False with output_mode="compact"
         - For observations in a small result: use include_observations=True with output_mode="compact"; metadata.truncated tells you
           when it dropped or shortened values
-        - For complete data dumps: use include_observations=True with output_mode="full_json_file"
+        - For a full dump: use include_observations=True with output_mode="full_json_file". Observations cover only the newest
+          100 traces; the others are marked observations_omitted, and fetch_trace reads theirs
     """
     state = cast(MCPState, ctx.request_context.lifespan_context)
 
@@ -3412,7 +3429,7 @@ async def get_session_details(
         if mode == OutputMode.FULL_JSON_STRING:
             return result
 
-        metadata_block = {"item_count": 1, "file_path": None, "file_info": None}
+        metadata_block = {"item_count": 1, "file_path": None, "file_info": None, **_observations_omitted_metadata(raw_traces)}
         if file_meta:
             metadata_block.update(file_meta)
 
@@ -3432,8 +3449,8 @@ async def get_user_sessions(
         description=(
             "If True, fetch and include the full observation objects instead of just IDs. "
             "Use this when you need access to system prompts, model parameters, or other details stored "
-            "within observations. Significantly increases response time but provides complete data. "
-            "Pairs well with output_mode='full_json_file' for complete dumps."
+            "within observations. Significantly increases response time. Covers only the newest "
+            f"{SESSION_OBSERVATION_TRACES} traces; metadata.observations_omitted counts the others, which fetch_trace reads."
         ),
     ),
     output_mode: OUTPUT_MODE_LITERAL = Field(
@@ -3454,7 +3471,7 @@ async def get_user_sessions(
         age: Minutes ago to start looking (e.g., 1440 for 24 hours)
         include_observations: If True, fetch and include the full observation objects instead of just IDs.
             Use this when you need access to system prompts, model parameters, or other details stored
-            within observations. Significantly increases response time but provides complete data.
+            within observations. Significantly increases response time.
         output_mode: Controls the output format and detail level
 
     Returns:
@@ -3467,7 +3484,8 @@ async def get_user_sessions(
         - For quick browsing: use include_observations=False with output_mode="compact"
         - For observations in a small result: use include_observations=True with output_mode="compact"; metadata.truncated tells you
           when it dropped or shortened values
-        - For complete data dumps: use include_observations=True with output_mode="full_json_file"
+        - For a full dump: use include_observations=True with output_mode="full_json_file". Observations cover only the newest
+          100 traces; the others are marked observations_omitted, and fetch_trace reads theirs
     """
     state = cast(MCPState, ctx.request_context.lifespan_context)
 
@@ -3543,6 +3561,7 @@ async def get_user_sessions(
             "item_count": len(sessions),
             "file_path": None,
             "file_info": None,
+            **_observations_omitted_metadata([trace for session in sessions for trace in session["traces"]]),
         }
         if file_meta:
             metadata_block.update(file_meta)
