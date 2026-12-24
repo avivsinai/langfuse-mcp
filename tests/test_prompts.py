@@ -125,3 +125,15 @@ def test_list_prompts_returns_update_time_and_config_from_sdk_response(state, mo
 
     assert listed["lastUpdatedAt"] == "2026-12-01T10:00:00+00:00"
     assert listed["lastConfig"] == {"temperature": 0.2}
+
+
+def test_list_prompts_keeps_an_empty_config(state, monkeypatch):
+    """An empty config is not a missing one, and no older field replaces it."""
+    from langfuse_mcp.__main__ import list_prompts
+
+    prompt = SimpleNamespace(name="greeting", type="text", last_config={}, config={"temperature": 1})
+    monkeypatch.setattr(state.langfuse_client.api.prompts, "list", lambda **_: SimpleNamespace(data=[prompt], meta=None))
+
+    listed = asyncio.run(list_prompts(FakeContext(state)))["data"][0]
+
+    assert listed["lastConfig"] == {}
