@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - GitHub Actions `Release request` workflow (`workflow_dispatch` version `X.Y.Z`) prepares `release/vX.Y.Z` and opens the `chore(release): vX.Y.Z` PR with squash auto-merge, so a release no longer requires running `scripts/release.sh` locally.
 
+### Deprecated
+- `--cache-size` is deprecated. It has no effect, because it set the size of caches that nothing read; they are removed.
+
 ### Fixed
 - **Security**: on the shared HTTP server, a caller who sent a known public key with a wrong secret key read that project, because the SDK keeps one client per public key and ignores the secret key of later callers. Each public and secret key pair now has its own client, so Langfuse rejects the wrong secret key. This also covers the public key of the server's startup credentials.
 - One slow Langfuse call no longer blocks the other tool calls. Up to 40 calls run at the same time; more calls wait. They ran one at a time, also for different projects on the shared HTTP server.

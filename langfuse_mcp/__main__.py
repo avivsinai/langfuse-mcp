@@ -19,7 +19,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -537,7 +536,7 @@ def _build_arg_parser(env_defaults: dict[str, Any]) -> argparse.ArgumentParser:
         default=env_defaults["timeout"],
         help="API timeout in seconds (default: 30). SDK defaults to 5s which is too aggressive. Set via LANGFUSE_TIMEOUT.",
     )
-    parser.add_argument("--cache-size", type=int, default=100, help="Size of LRU caches used for caching data")
+    parser.add_argument("--cache-size", type=int, default=100, help="Deprecated: accepted for old configurations, has no effect")
     parser.add_argument(
         "--dump-dir",
         type=str,
@@ -2347,8 +2346,7 @@ class _BoundedClientCache(LRUCache):
 class MCPState:
     """State object passed from lifespan context to tools.
 
-    Contains the Langfuse client instance and various caches used to optimize
-    performance when querying and filtering observations and exceptions.
+    Contains the default Langfuse client, the clients of the HTTP callers and the server settings.
     """
 
     langfuse_client: Langfuse | None
@@ -2357,19 +2355,6 @@ class MCPState:
     # Per-request project clients keyed by (public_key, secret_key); bounded to prevent
     # unbounded growth from arbitrary caller-supplied header pairs.
     project_clients: _BoundedClientCache = field(default_factory=lambda: _BoundedClientCache(maxsize=_MAX_PROJECT_CLIENTS))
-    # LRU caches for efficient exception lookup
-    observation_cache: LRUCache = field(
-        default_factory=lambda: LRUCache(maxsize=100), metadata={"description": "Cache for observations to reduce API calls"}
-    )
-    file_to_observations_map: LRUCache = field(
-        default_factory=lambda: LRUCache(maxsize=100), metadata={"description": "Mapping of file paths to observation IDs"}
-    )
-    exception_type_map: LRUCache = field(
-        default_factory=lambda: LRUCache(maxsize=100), metadata={"description": "Mapping of exception types to observation IDs"}
-    )
-    exceptions_by_filepath: LRUCache = field(
-        default_factory=lambda: LRUCache(maxsize=100), metadata={"description": "Mapping of file paths to exception details"}
-    )
     dump_dir: str | None = field(
         default=None, metadata={"description": "Directory to save full JSON dumps when 'output_mode' is 'full_json_file'"}
     )
@@ -2495,30 +2480,6 @@ def validate_age(age: int) -> int:
 
 ValidatedAge = Annotated[int, AfterValidator(validate_age)]
 """Type for validated age values within the configured maximum lookback window."""
-
-
-def clear_caches(state: MCPState) -> None:
-    """Clear all in-memory caches."""
-    state.observation_cache.clear()
-    state.file_to_observations_map.clear()
-    state.exception_type_map.clear()
-    state.exceptions_by_filepath.clear()
-
-    # Also clear the LRU cache
-    _get_cached_observation.cache_clear()
-
-    logger.debug("All caches cleared")
-
-
-@lru_cache(maxsize=1000)
-def _get_cached_observation(langfuse_client: Langfuse, observation_id: str) -> Any:
-    """Cache observation details to avoid duplicate API calls."""
-    try:
-        observation = _get_observation(langfuse_client, observation_id)
-        return _sdk_object_to_python(observation)
-    except Exception as e:
-        logger.warning(f"Error fetching observation {observation_id}: {str(e)}")
-        return None
 
 
 def _embed_observations_in_traces(langfuse_client: Langfuse, traces: list[Any]) -> None:
@@ -6376,7 +6337,6 @@ def app_factory(
     public_key: str | None,
     secret_key: str | None,
     host: str,
-    cache_size: int = 100,
     dump_dir: str | None = None,
     enabled_tools: set[str] | None = None,
     timeout: int = 30,
@@ -6389,7 +6349,6 @@ def app_factory(
         public_key: Langfuse public key
         secret_key: Langfuse secret key
         host: Langfuse API host URL
-        cache_size: Size of LRU caches
         dump_dir: Directory for full_json_file output mode
         enabled_tools: Tool groups to enable (default: all). Options: traces, observations, routing,
             sessions, exceptions, prompts, datasets, annotation_queues, scores, metrics, schema
@@ -6412,10 +6371,6 @@ def app_factory(
             langfuse_client=default_client,
             host=host,
             timeout=timeout,
-            observation_cache=LRUCache(maxsize=cache_size),
-            file_to_observations_map=LRUCache(maxsize=cache_size),
-            exception_type_map=LRUCache(maxsize=cache_size),
-            exceptions_by_filepath=LRUCache(maxsize=cache_size),
             dump_dir=dump_dir,
             default_output_mode=default_output_mode,
         )
@@ -6554,14 +6509,13 @@ def main():
             enabled_tools = ALL_TOOL_GROUPS
 
     logger.info(
-        f"Starting MCP - host:{args.host} timeout:{args.timeout}s cache:{args.cache_size} "
+        f"Starting MCP - host:{args.host} timeout:{args.timeout}s "
         f"tools:{sorted(enabled_tools)} read_only:{args.read_only} default_output_mode:{args.default_output_mode}"
     )
     app = app_factory(
         public_key=args.public_key,
         secret_key=args.secret_key,
         host=args.host,
-        cache_size=args.cache_size,
         dump_dir=args.dump_dir,
         enabled_tools=enabled_tools,
         timeout=args.timeout,
