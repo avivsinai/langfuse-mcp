@@ -853,8 +853,10 @@ V2_SCAN_MAX_REQUESTS = 50
 V2_MAX_LIMIT = 1000
 SCORES_V3_MAX_LIMIT = 100
 LEGACY_MAX_LIMIT = 100  # The v1 routes reject a larger limit.
-# Session tools list every trace, but read observations (one request per trace) only for the newest ones.
+# Session tools list every trace, but read observations only for the newest ones.
 SESSION_OBSERVATION_TRACES = 100
+# Observations are read for this many traces at once; the ids travel in the URL, so the number keeps it short.
+OBSERVATION_TRACE_BATCH = 50
 V2_FULL_FIELDS = "core,basic,time,io,metadata,model,usage,prompt,metrics,trace_context"
 V2_TRACE_ROOT_FIELDS = "core,basic,time,io,metadata,metrics,trace_context"
 V2_TRACE_COST_FIELDS = "core,basic,usage"
@@ -1028,18 +1030,16 @@ def _v2_page(method: Callable[..., Any], *, page: int, **request: Any) -> tuple[
     return _v2_request(method, cursor=cursor, **request)
 
 
-def _v2_collect(method: Callable[..., Any], **request: Any) -> list[Any]:
+def _v2_collect(method: Callable[..., Any], *, max_requests: int = V2_SCAN_MAX_REQUESTS, **request: Any) -> list[Any]:
     """Walk every page of a v2 listing; raise at the request cap instead of returning partial data."""
     rows: list[Any] = []
     cursor: str | None = None
-    for _ in range(V2_SCAN_MAX_REQUESTS):
+    for _ in range(max_requests):
         page_rows, cursor = _v2_request(method, cursor=cursor, **request)
         rows.extend(page_rows)
         if cursor is None:
             return rows
-    raise RuntimeError(
-        f"{ERR_V2_SCAN_LIMIT}: stopped after {V2_SCAN_MAX_REQUESTS} requests with more rows remaining. Narrow the query and retry."
-    )
+    raise RuntimeError(f"{ERR_V2_SCAN_LIMIT}: stopped after {max_requests} requests with more rows remaining. Narrow the query and retry.")
 
 
 def _v2_root(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1145,13 +1145,26 @@ def _list_traces_v2(
         traces = [trace for trace in traces if _metadata_matches(trace, metadata_rest)]
         pagination["filtered_count"] = len(traces)
     if include_observations:
-        for trace in traces if limit is not None else _observation_traces(traces):
-            trace["observations"] = [
-                row
-                for row in _v2_collect(method, trace_id=trace["id"], limit=V2_MAX_LIMIT, fields=V2_FULL_FIELDS)
-                if not _is_virtual_trace_root(row)
-            ]
+        _embed_v2_observations(method, traces if limit is not None else _observation_traces(traces))
     return traces, pagination
+
+
+def _embed_v2_observations(method: Callable[..., Any], traces: list[dict[str, Any]]) -> None:
+    """Add its observations to each trace, reading those of many traces with one listing."""
+    for start in range(0, len(traces), OBSERVATION_TRACE_BATCH):
+        observations: dict[Any, list[Any]] = {trace["id"]: [] for trace in traces[start : start + OBSERVATION_TRACE_BATCH]}
+        rows = _v2_collect(
+            method,
+            max_requests=V2_SCAN_MAX_REQUESTS * len(observations),
+            limit=V2_MAX_LIMIT,
+            fields=V2_FULL_FIELDS,
+            filters=[{"type": "stringOptions", "column": "traceId", "operator": "any of", "value": list(observations)}],
+        )
+        for row in rows:
+            if not _is_virtual_trace_root(row):
+                observations[row["trace_id"]].append(row)
+        for trace in traces[start : start + OBSERVATION_TRACE_BATCH]:
+            trace["observations"] = observations[trace["id"]]
 
 
 def _observation_traces(traces: list[Any]) -> list[Any]:
