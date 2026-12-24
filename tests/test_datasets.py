@@ -7,7 +7,7 @@ import inspect
 
 import pytest
 
-from tests.fakes import FakeContext, FakeDataset, FakeDatasetItem, FakeLangfuse, FakeLangfuseV4
+from tests.fakes import FakeContext, FakeDataset, FakeDatasetItem, FakeLangfuse, FakeLangfuseV4, FakePaginatedResponse
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Tool Registration Test
@@ -108,6 +108,25 @@ def test_list_datasets(state):
     names = [d["name"] for d in result["data"]]
     assert "dataset-1" in names
     assert "dataset-2" in names
+
+
+def test_list_tools_report_total_from_sdk_response(state, monkeypatch):
+    """The API sends the item count as ``totalItems`` and the SDK models rename it to ``total_items``."""
+    from langfuse_mcp.__main__ import list_annotation_queues, list_dataset_items, list_datasets, list_prompts
+
+    def list_page(**_):
+        return FakePaginatedResponse(data=[], meta={"page": 1, "limit": 50, "total_items": 120, "total_pages": 3})
+
+    api = state.langfuse_client.api
+    monkeypatch.setattr(api.datasets, "list", list_page)
+    monkeypatch.setattr(api.dataset_items, "list", list_page)
+    monkeypatch.setattr(api.prompts, "list", list_page)
+    monkeypatch.setattr(api.annotation_queues, "list_queues", list_page)
+
+    ctx = FakeContext(state)
+    calls = (list_datasets(ctx), list_dataset_items(ctx, dataset_name="eval-set"), list_prompts(ctx), list_annotation_queues(ctx))
+    for call in calls:
+        assert asyncio.run(call)["metadata"]["total"] == 120
 
 
 def test_get_dataset(state):
