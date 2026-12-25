@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Removed the code paths for Langfuse SDK 3, which the `langfuse>=4.13.1` requirement already excludes. Tool results and requests do not change. The legacy v1 routes for self-hosted servers stay.
+- The skill publish jobs install skild 0.13.1 from a lockfile (`.github/skild`) instead of the newest version.
 
 ### Added
 - GitHub Actions `Release request` workflow (`workflow_dispatch` version `X.Y.Z`) prepares `release/vX.Y.Z` and opens the `chore(release): vX.Y.Z` PR with squash auto-merge, so a release no longer requires running `scripts/release.sh` locally.
