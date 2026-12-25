@@ -59,9 +59,35 @@ _PROBE = textwrap.dedent(
 )
 
 
-def _probe() -> dict:
+# ``client_of`` resolves the client of one HTTP caller through a cache that evicts all the time.
+_CALLERS = textwrap.dedent(
+    """
+    import base64
+    import json
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from langfuse_mcp import __main__ as server
+
+    state = server.MCPState(
+        langfuse_client=None,
+        host="http://127.0.0.1:9",
+        project_clients=server._BoundedClientCache(maxsize=2),
+    )
+
+    def client_of(public_key, secret_key):
+        header = "Basic " + base64.b64encode(f"{public_key}:{secret_key}".encode()).decode()
+        request = SimpleNamespace(headers={"authorization": header})
+        ctx = SimpleNamespace(request_context=SimpleNamespace(lifespan_context=state, request=request))
+        return server._resolve_client(state, ctx)
+    """
+)
+
+
+def _probe(source: str = _PROBE) -> dict:
     result = subprocess.run(
-        [sys.executable, "-c", _PROBE],
+        [sys.executable, "-c", source],
         cwd=_REPO_ROOT,
         capture_output=True,
         text=True,
@@ -107,3 +133,60 @@ def test_removed_routes_are_absent_on_sdk5():
         assert not any(probe["paths"][path] for path in removed)
     else:
         assert all(probe["paths"][path] for path in removed)
+
+
+def test_parallel_callers_get_a_client_with_their_own_credentials():
+    """Callers on 16 threads never get a client that holds the keys of another caller."""
+    source = """
+def held_keys(caller):
+    resources = client_of(*caller)._resources
+    return resources.public_key, resources.secret_key
+
+callers = [(f"pk-{n % 3}", f"sk-{n % 7}") for n in range(42)]
+with ThreadPoolExecutor(16) as pool:
+    held = list(pool.map(held_keys, callers))
+print(json.dumps({"foreign": [pair for pair in zip(callers, held) if pair[0] != pair[1]]}))
+"""
+    foreign = _probe(_CALLERS + source)["foreign"]
+
+    assert foreign == [], "callers got a client with the keys of somebody else"
+
+
+def test_evicted_clients_leave_no_thread_behind():
+    """Threads grow with the clients in the cache, not with every client the server has ever created."""
+    source = """
+def threads_after(clients):
+    created = [client_of(f"pk-{n}", "sk") for n in range(clients)]
+    for evicted in created[:-2]:
+        for thread in evicted._resources.prompt_cache._task_manager._consumers:
+            thread.join(1)
+    return threading.active_count()
+
+print(json.dumps({"full_cache": threads_after(2), "after_evictions": threads_after(5)}))
+"""
+    threads = _probe(_CALLERS + source)
+
+    assert threads["after_evictions"] == threads["full_cache"], "evicted clients left threads behind"
+
+
+def test_eviction_does_not_wait_for_a_prompt_refresh():
+    """Eviction runs under the lock that every HTTP caller takes, so a slow refresh must not hold it."""
+    source = """
+refreshing, upstream_answers = threading.Event(), threading.Event()
+
+def slow_refresh():
+    refreshing.set()
+    upstream_answers.wait()
+
+client_of("pk-0", "sk")._resources.prompt_cache.add_refresh_prompt_task("prompt", slow_refresh)
+refreshing.wait()
+client_of("pk-1", "sk")
+new_caller = threading.Thread(target=client_of, args=("pk-2", "sk"))
+new_caller.start()
+new_caller.join(2)
+waited = new_caller.is_alive()
+upstream_answers.set()
+new_caller.join()
+print(json.dumps({"waited": waited}))
+"""
+    assert not _probe(_CALLERS + source)["waited"], "a new caller waited for the prompt refresh of an evicted client"

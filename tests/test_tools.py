@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
+import threading
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -413,6 +415,55 @@ def test_route_tools_read_the_project_of_the_caller(tmp_path, tool_name, argumen
 
     assert default_client.api.observations.calls == []
     assert len(caller_client.api.observations.calls) == 1
+
+
+def test_parallel_calls_overlap_and_keep_their_projects_apart(tmp_path):
+    """Four slow calls from two projects are in flight together, and each caller reads its own project."""
+    from langfuse_mcp import __main__ as server
+
+    all_in_flight = threading.Barrier(4, timeout=1)
+    state = server.MCPState(langfuse_client=None, dump_dir=str(tmp_path))
+    overlapped = []
+    for project in ("a", "b"):
+        client = FakeLangfuseV4()
+        client._store.observations["obs_1"].name = project
+
+        def get_many(serve=client.api.observations.get_many, *, cursor=None, filter=None, **kwargs):
+            with contextlib.suppress(threading.BrokenBarrierError):
+                all_in_flight.wait()
+                overlapped.append(filter)
+            return serve(cursor=cursor, filter=filter, **kwargs)
+
+        client.api.observations.get_many = get_many
+        state.project_clients[(f"pk-{project}", f"sk-{project}")] = client
+
+    async def read_as(project):
+        ctx = FakeContext(state)
+        header = "Basic " + base64.b64encode(f"pk-{project}:sk-{project}".encode()).decode()
+        ctx.request_context.request = SimpleNamespace(headers={"authorization": header})
+        return (await server.fetch_observation(ctx, observation_id="obs_1"))["data"]["name"]
+
+    async def read_in_parallel():
+        return await asyncio.gather(*(read_as(project) for project in "abab"))
+
+    names = asyncio.run(read_in_parallel())
+
+    assert len(overlapped) == 4, "the calls ran one at a time"
+    assert names == ["a", "b", "a", "b"]
+
+
+def test_dumps_of_the_same_moment_do_not_overwrite_each_other(state, monkeypatch):
+    """Parallel calls can save at the same microsecond; the file a caller is given keeps that caller's data."""
+    from langfuse_mcp import __main__ as server
+
+    moment = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(server, "datetime", SimpleNamespace(now=lambda tz: moment))
+
+    first = server.save_full_data_to_file({"project": "a"}, "traces", state)
+    server.save_full_data_to_file({"project": "b"}, "traces", state)
+
+    with open(first["file_path"]) as saved:
+        assert json.load(saved) == {"project": "a"}
 
 
 def test_route_decision_is_found_behind_newer_spans(tmp_path):

@@ -19,13 +19,13 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Any, Literal, cast
 
+import anyio.to_thread
 from cachetools import LRUCache
 from langfuse import Langfuse
 from mcp.server.mcpserver import Context, MCPServer
@@ -536,7 +536,7 @@ def _build_arg_parser(env_defaults: dict[str, Any]) -> argparse.ArgumentParser:
         default=env_defaults["timeout"],
         help="API timeout in seconds (default: 30). SDK defaults to 5s which is too aggressive. Set via LANGFUSE_TIMEOUT.",
     )
-    parser.add_argument("--cache-size", type=int, default=100, help="Size of LRU caches used for caching data")
+    parser.add_argument("--cache-size", type=int, default=100, help="Deprecated: accepted for old configurations, has no effect")
     parser.add_argument(
         "--dump-dir",
         type=str,
@@ -701,14 +701,19 @@ def _normalize_field_default(value: Any) -> Any:
 
 
 def _normalize_tool_fields(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """Wrap a tool coroutine so an unresolved ``Field(...)`` default never reaches its body.
+    """Wrap a synchronous tool as a coroutine that runs it on a worker thread, with plain argument values.
 
-    MCP tool calls validate arguments through Pydantic before the tool function runs, so a
-    registered call always sees plain values. A caller that awaits the coroutine directly --
-    a test, an embedder, another tool -- skips that validation: any omitted Field-default
-    parameter binds to the literal ``FieldInfo`` object via Python's own default-argument
-    mechanism. ``FieldInfo`` is truthy, so an unguarded ``if name:`` (or a bare pass-through
-    into an SDK kwargs dict) treats it as a real filter value.
+    The Langfuse SDK client blocks, so a tool body on the event loop would stop every other
+    call of the server until its request ends. AnyIO runs at most 40 worker threads per event
+    loop; further calls wait for a free one.
+
+    The wrapper also keeps an unresolved ``Field(...)`` default out of the body. MCP tool calls
+    validate arguments through Pydantic before the tool function runs, so a registered call
+    always sees plain values. A caller that awaits the coroutine directly -- a test, an
+    embedder, another tool -- skips that validation: any omitted Field-default parameter binds
+    to the literal ``FieldInfo`` object via Python's own default-argument mechanism.
+    ``FieldInfo`` is truthy, so an unguarded ``if name:`` (or a bare pass-through into an SDK
+    kwargs dict) treats it as a real filter value.
 
     This applies ``_normalize_field_default`` to every bound argument at the call boundary,
     once, instead of hand-normalizing each parameter inside every tool body.
@@ -722,7 +727,7 @@ def _normalize_tool_fields(fn: Callable[..., Any]) -> Callable[..., Any]:
         for param_name, value in bound.arguments.items():
             if FieldInfo is not None and isinstance(value, FieldInfo):
                 bound.arguments[param_name] = _normalize_field_default(value)
-        return await fn(*bound.args, **bound.kwargs)
+        return await anyio.to_thread.run_sync(functools.partial(fn, *bound.args, **bound.kwargs))
 
     wrapper.__signature__ = sig  # pyright: ignore[reportAttributeAccessIssue]
     return wrapper
@@ -847,8 +852,10 @@ V2_SCAN_MAX_REQUESTS = 50
 V2_MAX_LIMIT = 1000
 SCORES_V3_MAX_LIMIT = 100
 LEGACY_MAX_LIMIT = 100  # The v1 routes reject a larger limit.
-# Session tools list every trace, but read observations (one request per trace) only for the newest ones.
+# Session tools list every trace, but read observations only for the newest ones.
 SESSION_OBSERVATION_TRACES = 100
+# Observations are read for this many traces at once; the ids travel in the URL, so the number keeps it short.
+OBSERVATION_TRACE_BATCH = 50
 V2_FULL_FIELDS = "core,basic,time,io,metadata,model,usage,prompt,metrics,trace_context"
 V2_TRACE_ROOT_FIELDS = "core,basic,time,io,metadata,metrics,trace_context"
 V2_TRACE_COST_FIELDS = "core,basic,usage"
@@ -1022,18 +1029,16 @@ def _v2_page(method: Callable[..., Any], *, page: int, **request: Any) -> tuple[
     return _v2_request(method, cursor=cursor, **request)
 
 
-def _v2_collect(method: Callable[..., Any], **request: Any) -> list[Any]:
+def _v2_collect(method: Callable[..., Any], *, max_requests: int = V2_SCAN_MAX_REQUESTS, **request: Any) -> list[Any]:
     """Walk every page of a v2 listing; raise at the request cap instead of returning partial data."""
     rows: list[Any] = []
     cursor: str | None = None
-    for _ in range(V2_SCAN_MAX_REQUESTS):
+    for _ in range(max_requests):
         page_rows, cursor = _v2_request(method, cursor=cursor, **request)
         rows.extend(page_rows)
         if cursor is None:
             return rows
-    raise RuntimeError(
-        f"{ERR_V2_SCAN_LIMIT}: stopped after {V2_SCAN_MAX_REQUESTS} requests with more rows remaining. Narrow the query and retry."
-    )
+    raise RuntimeError(f"{ERR_V2_SCAN_LIMIT}: stopped after {max_requests} requests with more rows remaining. Narrow the query and retry.")
 
 
 def _v2_root(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1139,13 +1144,26 @@ def _list_traces_v2(
         traces = [trace for trace in traces if _metadata_matches(trace, metadata_rest)]
         pagination["filtered_count"] = len(traces)
     if include_observations:
-        for trace in traces if limit is not None else _observation_traces(traces):
-            trace["observations"] = [
-                row
-                for row in _v2_collect(method, trace_id=trace["id"], limit=V2_MAX_LIMIT, fields=V2_FULL_FIELDS)
-                if not _is_virtual_trace_root(row)
-            ]
+        _embed_v2_observations(method, traces if limit is not None else _observation_traces(traces))
     return traces, pagination
+
+
+def _embed_v2_observations(method: Callable[..., Any], traces: list[dict[str, Any]]) -> None:
+    """Add its observations to each trace, reading those of many traces with one listing."""
+    for start in range(0, len(traces), OBSERVATION_TRACE_BATCH):
+        observations: dict[Any, list[Any]] = {trace["id"]: [] for trace in traces[start : start + OBSERVATION_TRACE_BATCH]}
+        rows = _v2_collect(
+            method,
+            max_requests=V2_SCAN_MAX_REQUESTS * len(observations),
+            limit=V2_MAX_LIMIT,
+            fields=V2_FULL_FIELDS,
+            filters=[{"type": "stringOptions", "column": "traceId", "operator": "any of", "value": list(observations)}],
+        )
+        for row in rows:
+            if not _is_virtual_trace_root(row):
+                observations[row["trace_id"]].append(row)
+        for trace in traces[start : start + OBSERVATION_TRACE_BATCH]:
+            trace["observations"] = observations[trace["id"]]
 
 
 def _observation_traces(traces: list[Any]) -> list[Any]:
@@ -2235,8 +2253,8 @@ def save_full_data_to_file(data: Any, base_filename_prefix: str, state: "MCPStat
         # Serialize the data with pretty-printing for better readability
         json_str = json.dumps(data, default=str, indent=2)
 
-        # Write to file
-        with open(filepath, "w", encoding="utf-8") as f:
+        # Never overwrite: a parallel call, maybe for another project, can hold the same timestamp
+        with open(filepath, "x", encoding="utf-8") as f:
             f.write(json_str)
 
         logger.info(f"Full data saved to {filepath}")
@@ -2299,6 +2317,8 @@ def process_data_with_mode(
 
 
 _MAX_PROJECT_CLIENTS = 32  # Maximum number of per-request Langfuse clients to cache.
+# Tool calls run on several threads. The lock also covers client creation, because the SDK's own registry is process-wide.
+_project_clients_lock = Lock()
 
 
 class _BoundedClientCache(LRUCache):
@@ -2308,14 +2328,15 @@ class _BoundedClientCache(LRUCache):
     calls :meth:`popitem` to evict the least-recently-used entry before
     inserting the new one.  We override that hook to cleanly close the evicted
     ``Langfuse`` client so file-handles and background threads are not leaked.
+    A call that still uses the evicted client can finish.
     """
 
     def popitem(self) -> tuple[tuple[str, str], "Langfuse"]:
         """Remove the LRU client, flush and shut it down, then return the pair."""
         key, client = super().popitem()
         try:
-            client.flush()
-            client.shutdown()
+            _compat.close_sdk_client(client)
+            _compat.forget_sdk_client(key[0])
         except Exception as exc:  # pragma: no cover
             logger.warning("Error closing evicted Langfuse client for key=%s…: %s", key[0][:8], exc)
         return key, client
@@ -2325,8 +2346,7 @@ class _BoundedClientCache(LRUCache):
 class MCPState:
     """State object passed from lifespan context to tools.
 
-    Contains the Langfuse client instance and various caches used to optimize
-    performance when querying and filtering observations and exceptions.
+    Contains the default Langfuse client, the clients of the HTTP callers and the server settings.
     """
 
     langfuse_client: Langfuse | None
@@ -2335,19 +2355,6 @@ class MCPState:
     # Per-request project clients keyed by (public_key, secret_key); bounded to prevent
     # unbounded growth from arbitrary caller-supplied header pairs.
     project_clients: _BoundedClientCache = field(default_factory=lambda: _BoundedClientCache(maxsize=_MAX_PROJECT_CLIENTS))
-    # LRU caches for efficient exception lookup
-    observation_cache: LRUCache = field(
-        default_factory=lambda: LRUCache(maxsize=100), metadata={"description": "Cache for observations to reduce API calls"}
-    )
-    file_to_observations_map: LRUCache = field(
-        default_factory=lambda: LRUCache(maxsize=100), metadata={"description": "Mapping of file paths to observation IDs"}
-    )
-    exception_type_map: LRUCache = field(
-        default_factory=lambda: LRUCache(maxsize=100), metadata={"description": "Mapping of exception types to observation IDs"}
-    )
-    exceptions_by_filepath: LRUCache = field(
-        default_factory=lambda: LRUCache(maxsize=100), metadata={"description": "Mapping of file paths to exception details"}
-    )
     dump_dir: str | None = field(
         default=None, metadata={"description": "Directory to save full JSON dumps when 'output_mode' is 'full_json_file'"}
     )
@@ -2388,6 +2395,26 @@ def _parse_basic_auth(header: str) -> tuple[str, str]:
     return public_key, secret_key
 
 
+def _create_client(public_key: str, secret_key: str, host: str, timeout: int) -> Langfuse:
+    """Create a client that sends exactly these credentials and records no traces of its own."""
+    init_params = inspect.signature(Langfuse.__init__).parameters
+    langfuse_kwargs: dict[str, Any] = {
+        "public_key": public_key,
+        "secret_key": secret_key,
+        "host": host,
+        "debug": False,
+        # Disable background batching: clients must not accumulate events between MCP tool calls.
+        "flush_at": 0,
+        "flush_interval": None,
+    }
+    if "timeout" in init_params:
+        langfuse_kwargs["timeout"] = timeout
+    if "tracing_enabled" in init_params:
+        langfuse_kwargs["tracing_enabled"] = False
+    _compat.forget_sdk_client(public_key)
+    return Langfuse(**langfuse_kwargs)
+
+
 def _resolve_client(state: "MCPState", ctx: Context) -> Langfuse:
     """Resolve a Langfuse client from an HTTP Authorization header or fall back to the default.
 
@@ -2403,25 +2430,11 @@ def _resolve_client(state: "MCPState", ctx: Context) -> Langfuse:
             # Raises ValueError on any malformed input — no silent fallback to default.
             public_key, secret_key = _parse_basic_auth(auth_header)
             cache_key = (public_key, secret_key)
-            if cache_key not in state.project_clients:
-                init_params = inspect.signature(Langfuse.__init__).parameters
-                langfuse_kwargs: dict[str, Any] = {
-                    "public_key": public_key,
-                    "secret_key": secret_key,
-                    "host": state.host,
-                    "debug": False,
-                    # Disable background batching: per-request clients must not hold
-                    # background threads or accumulate events between MCP tool calls.
-                    "flush_at": 0,
-                    "flush_interval": None,
-                }
-                if "timeout" in init_params:
-                    langfuse_kwargs["timeout"] = state.timeout
-                if "tracing_enabled" in init_params:
-                    langfuse_kwargs["tracing_enabled"] = False
-                logger.info("Creating Langfuse client for public_key=%s…", public_key[:8])
-                state.project_clients[cache_key] = Langfuse(**langfuse_kwargs)
-            return state.project_clients[cache_key]
+            with _project_clients_lock:
+                if cache_key not in state.project_clients:
+                    logger.info("Creating Langfuse client for public_key=%s…", public_key[:8])
+                    state.project_clients[cache_key] = _create_client(public_key, secret_key, state.host, state.timeout)
+                return state.project_clients[cache_key]
     if state.langfuse_client is None:
         raise ValueError(
             "No Langfuse credentials. Provide an "
@@ -2469,31 +2482,7 @@ ValidatedAge = Annotated[int, AfterValidator(validate_age)]
 """Type for validated age values within the configured maximum lookback window."""
 
 
-def clear_caches(state: MCPState) -> None:
-    """Clear all in-memory caches."""
-    state.observation_cache.clear()
-    state.file_to_observations_map.clear()
-    state.exception_type_map.clear()
-    state.exceptions_by_filepath.clear()
-
-    # Also clear the LRU cache
-    _get_cached_observation.cache_clear()
-
-    logger.debug("All caches cleared")
-
-
-@lru_cache(maxsize=1000)
-def _get_cached_observation(langfuse_client: Langfuse, observation_id: str) -> Any:
-    """Cache observation details to avoid duplicate API calls."""
-    try:
-        observation = _get_observation(langfuse_client, observation_id)
-        return _sdk_object_to_python(observation)
-    except Exception as e:
-        logger.warning(f"Error fetching observation {observation_id}: {str(e)}")
-        return None
-
-
-async def _embed_observations_in_traces(langfuse_client: Langfuse, traces: list[Any]) -> None:
+def _embed_observations_in_traces(langfuse_client: Langfuse, traces: list[Any]) -> None:
     """Fetch and embed full observation objects into traces.
 
     This replaces the observation IDs list with a list of the actual observation objects.
@@ -2541,7 +2530,7 @@ async def _embed_observations_in_traces(langfuse_client: Langfuse, traces: list[
 
 
 @_normalize_tool_fields
-async def fetch_traces(
+def fetch_traces(
     ctx: Context,
     age: ValidatedAge = Field(..., description="Minutes ago to start looking (e.g., 1440 for 24 hours)", gt=0, le=MAX_AGE_MINUTES),
     name: str | None = Field(None, description="Name of the trace to filter by"),
@@ -2608,7 +2597,7 @@ async def fetch_traces(
         # If include_observations is True, fetch and embed the full observation objects
         if include_observations and raw_traces:
             logger.info(f"Fetching full observation details for {sum(len(t.get('observations', [])) for t in raw_traces)} observations")
-            await _embed_observations_in_traces(_resolve_client(state, ctx), raw_traces)
+            _embed_observations_in_traces(_resolve_client(state, ctx), raw_traces)
 
         # Process based on output mode
         mode = _ensure_output_mode(output_mode)
@@ -2640,7 +2629,7 @@ async def fetch_traces(
 
 
 @_normalize_tool_fields
-async def fetch_trace(
+def fetch_trace(
     ctx: Context,
     trace_id: str = Field(..., description="The ID of the trace to fetch (unique identifier string)"),
     include_observations: bool = Field(
@@ -2713,7 +2702,7 @@ async def fetch_trace(
             embedded = raw_trace.get("observations", []) if isinstance(raw_trace, dict) else []
             if embedded and isinstance(embedded[0], str):
                 logger.info(f"Fetching full observation details for {len(embedded)} observations")
-                await _embed_observations_in_traces(_resolve_client(state, ctx), [raw_trace])
+                _embed_observations_in_traces(_resolve_client(state, ctx), [raw_trace])
 
         # Process based on output mode
         mode = _ensure_output_mode(output_mode)
@@ -2740,7 +2729,7 @@ async def fetch_trace(
 
 
 @_normalize_tool_fields
-async def fetch_observations(
+def fetch_observations(
     ctx: Context,
     type: OBSERVATION_TYPE_LITERAL | None = Field(
         None,
@@ -2841,7 +2830,7 @@ async def fetch_observations(
 
 
 @_normalize_tool_fields
-async def fetch_observation(
+def fetch_observation(
     ctx: Context,
     observation_id: str = Field(..., description="The ID of the observation to fetch (unique identifier string)"),
     output_mode: OUTPUT_MODE_LITERAL = Field(
@@ -2945,7 +2934,7 @@ def _list_route_decision_records(
 
 
 @_normalize_tool_fields
-async def find_route_decisions(
+def find_route_decisions(
     ctx: Context,
     age: ValidatedAge = Field(MAX_AGE_MINUTES, description=AGE_LOOKBACK_DESCRIPTION, gt=0, le=MAX_AGE_MINUTES),
     trace_id: str | None = Field(None, description="Optional Langfuse trace ID filter"),
@@ -3020,7 +3009,7 @@ async def find_route_decisions(
 
 
 @_normalize_tool_fields
-async def get_route_decision(
+def get_route_decision(
     ctx: Context,
     decision_id: str = Field(..., description="Route-decision metadata decision_id to fetch"),
     age: ValidatedAge = Field(MAX_AGE_MINUTES, description=AGE_LOOKBACK_DESCRIPTION, gt=0, le=MAX_AGE_MINUTES),
@@ -3084,7 +3073,7 @@ async def get_route_decision(
 
 
 @_normalize_tool_fields
-async def summarize_route_decisions(
+def summarize_route_decisions(
     ctx: Context,
     age: ValidatedAge = Field(MAX_AGE_MINUTES, description=AGE_LOOKBACK_DESCRIPTION, gt=0, le=MAX_AGE_MINUTES),
     trace_id: str | None = Field(None, description="Optional Langfuse trace ID filter"),
@@ -3173,7 +3162,7 @@ async def summarize_route_decisions(
 
 
 @_normalize_tool_fields
-async def find_low_confidence_route_decisions(
+def find_low_confidence_route_decisions(
     ctx: Context,
     age: ValidatedAge = Field(MAX_AGE_MINUTES, description=AGE_LOOKBACK_DESCRIPTION, gt=0, le=MAX_AGE_MINUTES),
     trace_id: str | None = Field(None, description="Optional Langfuse trace ID filter"),
@@ -3256,7 +3245,7 @@ async def find_low_confidence_route_decisions(
 
 
 @_normalize_tool_fields
-async def fetch_sessions(
+def fetch_sessions(
     ctx: Context,
     age: ValidatedAge = Field(..., description="Minutes ago to start looking (e.g., 1440 for 24 hours)", gt=0, le=MAX_AGE_MINUTES),
     page: int = Field(1, description="Page number for pagination (starts at 1)"),
@@ -3329,7 +3318,7 @@ async def fetch_sessions(
 
 
 @_normalize_tool_fields
-async def get_session_details(
+def get_session_details(
     ctx: Context,
     session_id: str = Field(..., description="The ID of the session to retrieve (unique identifier string)"),
     include_observations: bool = Field(
@@ -3414,7 +3403,7 @@ async def get_session_details(
             total_observations = sum(len(t.get("observations", [])) for t in raw_traces)
             if total_observations > 0:
                 logger.info(f"Fetching full observation details for {total_observations} observations across {len(raw_traces)} traces")
-                await _embed_observations_in_traces(_resolve_client(state, ctx), raw_traces)
+                _embed_observations_in_traces(_resolve_client(state, ctx), raw_traces)
 
         first_timestamp, last_timestamp = _timestamp_range(raw_traces)
 
@@ -3450,7 +3439,7 @@ async def get_session_details(
 
 
 @_normalize_tool_fields
-async def get_user_sessions(
+def get_user_sessions(
     ctx: Context,
     user_id: str = Field(..., description="The ID of the user to retrieve sessions for"),
     age: ValidatedAge = Field(..., description="Minutes ago to start looking (e.g., 1440 for 24 hours)", gt=0, le=MAX_AGE_MINUTES),
@@ -3529,7 +3518,7 @@ async def get_user_sessions(
             total_observations = sum(len(t.get("observations", [])) for t in raw_traces)
             if total_observations > 0:
                 logger.info(f"Fetching full observation details for {total_observations} observations across {len(raw_traces)} traces")
-                await _embed_observations_in_traces(_resolve_client(state, ctx), raw_traces)
+                _embed_observations_in_traces(_resolve_client(state, ctx), raw_traces)
 
         # Group traces by session_id
         sessions_dict: dict[str, dict[str, Any]] = {}
@@ -3583,7 +3572,7 @@ async def get_user_sessions(
 
 
 @_normalize_tool_fields
-async def find_exceptions(
+def find_exceptions(
     ctx: Context,
     age: ValidatedAge = Field(..., description=AGE_LOOKBACK_DESCRIPTION, gt=0, le=MAX_AGE_MINUTES),
     group_by: Literal["file", "function", "type", "name", "observation_type"] = Field(
@@ -3666,7 +3655,7 @@ async def find_exceptions(
 
 
 @_normalize_tool_fields
-async def find_exceptions_in_file(
+def find_exceptions_in_file(
     ctx: Context,
     filepath: str = Field(..., description="Path to the file to search for exceptions (full path including extension)"),
     age: ValidatedAge = Field(..., description=AGE_LOOKBACK_DESCRIPTION, gt=0, le=MAX_AGE_MINUTES),
@@ -3750,7 +3739,7 @@ async def find_exceptions_in_file(
 
 
 @_normalize_tool_fields
-async def get_exception_details(
+def get_exception_details(
     ctx: Context,
     trace_id: str = Field(..., description="The ID of the trace to analyze for exceptions (unique identifier string)"),
     span_id: str | None = Field(None, description="Optional span ID to filter by specific span (unique identifier string)"),
@@ -3841,7 +3830,7 @@ async def get_exception_details(
 
 
 @_normalize_tool_fields
-async def get_error_count(
+def get_error_count(
     ctx: Context,
     age: ValidatedAge = Field(..., description=AGE_LOOKBACK_DESCRIPTION, gt=0, le=MAX_AGE_MINUTES),
 ) -> ResponseDict:
@@ -3893,7 +3882,7 @@ async def get_error_count(
 
 
 @_normalize_tool_fields
-async def get_data_schema(ctx: Context, dummy: str = "") -> str:
+def get_data_schema(ctx: Context, dummy: str = "") -> str:
     """Get schema of trace, span and event objects.
 
     Args:
@@ -3996,7 +3985,7 @@ Scores are evaluations attached to traces or observations.
 
 
 @_normalize_tool_fields
-async def get_prompt(
+def get_prompt(
     ctx: Context,
     name: str = Field(..., description="The name of the prompt to fetch"),
     label: str | None = Field(
@@ -4099,7 +4088,7 @@ async def get_prompt(
 
 
 @_normalize_tool_fields
-async def get_prompt_unresolved(
+def get_prompt_unresolved(
     ctx: Context,
     name: str = Field(..., description="The name of the prompt to fetch"),
     label: str | None = Field(
@@ -4182,7 +4171,7 @@ async def get_prompt_unresolved(
 
 
 @_normalize_tool_fields
-async def list_prompts(
+def list_prompts(
     ctx: Context,
     name: str | None = Field(None, description="Filter by exact prompt name"),
     label: str | None = Field(None, description="Filter by label (e.g., 'production', 'staging')"),
@@ -4263,7 +4252,7 @@ async def list_prompts(
 
 
 @_normalize_tool_fields
-async def create_text_prompt(
+def create_text_prompt(
     ctx: Context,
     name: str = Field(..., description="The name of the prompt to create"),
     prompt: str = Field(..., description="Prompt text content (supports {{variables}})"),
@@ -4336,7 +4325,7 @@ async def create_text_prompt(
 
 
 @_normalize_tool_fields
-async def create_chat_prompt(
+def create_chat_prompt(
     ctx: Context,
     name: str = Field(..., description="The name of the prompt to create"),
     prompt: list[dict[str, Any]] = Field(
@@ -4415,7 +4404,7 @@ async def create_chat_prompt(
 
 
 @_normalize_tool_fields
-async def update_prompt_labels(
+def update_prompt_labels(
     ctx: Context,
     name: str = Field(..., description="The name of the prompt to update"),
     version: int = Field(..., ge=1, description="The prompt version to update"),
@@ -4518,7 +4507,7 @@ async def update_prompt_labels(
 
 
 @_normalize_tool_fields
-async def list_datasets(
+def list_datasets(
     ctx: Context,
     page: int = Field(1, ge=1, description="Page number for pagination (starts at 1)"),
     limit: int = Field(50, ge=1, le=100, description="Items per page (max 100)"),
@@ -4581,7 +4570,7 @@ async def list_datasets(
 
 
 @_normalize_tool_fields
-async def get_dataset(
+def get_dataset(
     ctx: Context,
     name: str = Field(..., description="The name of the dataset to fetch"),
 ) -> ResponseDict:
@@ -4625,7 +4614,7 @@ async def get_dataset(
 
 
 @_normalize_tool_fields
-async def list_dataset_items(
+def list_dataset_items(
     ctx: Context,
     dataset_name: str = Field(..., description="The name of the dataset to list items from"),
     source_trace_id: str | None = Field(None, description="Filter by source trace ID"),
@@ -4709,7 +4698,7 @@ async def list_dataset_items(
 
 
 @_normalize_tool_fields
-async def get_dataset_item(
+def get_dataset_item(
     ctx: Context,
     item_id: str = Field(..., description="The ID of the dataset item to fetch"),
     output_mode: OUTPUT_MODE_LITERAL = Field(
@@ -4770,7 +4759,7 @@ async def get_dataset_item(
 
 
 @_normalize_tool_fields
-async def create_dataset(
+def create_dataset(
     ctx: Context,
     name: str = Field(..., description="Name for the new dataset (must be unique in project)"),
     description: str | None = Field(None, description="Optional description of the dataset"),
@@ -4829,7 +4818,7 @@ async def create_dataset(
 
 
 @_normalize_tool_fields
-async def create_dataset_item(
+def create_dataset_item(
     ctx: Context,
     dataset_name: str = Field(..., description="Name of the dataset to add the item to"),
     input: Any = Field(None, description="Input data for the dataset item (any JSON-serializable value)"),
@@ -4909,7 +4898,7 @@ async def create_dataset_item(
 
 
 @_normalize_tool_fields
-async def delete_dataset_item(
+def delete_dataset_item(
     ctx: Context,
     item_id: str = Field(..., description="The ID of the dataset item to delete"),
 ) -> ResponseDict:
@@ -5037,7 +5026,7 @@ def _legacy_experiment_read_error(exc: Exception, *, has_probe: bool) -> None:
 
 
 @_normalize_tool_fields
-async def list_dataset_runs(
+def list_dataset_runs(
     ctx: Context,
     dataset_name: str = Field(..., description="The name of the dataset to list runs from"),
     page: int = Field(1, ge=1, description="Page number for pagination (starts at 1)"),
@@ -5107,7 +5096,7 @@ async def list_dataset_runs(
 
 
 @_normalize_tool_fields
-async def get_dataset_run(
+def get_dataset_run(
     ctx: Context,
     dataset_name: str = Field(..., description="The name of the dataset that owns the run"),
     run_name: str = Field(..., description="The dataset run name to fetch"),
@@ -5174,7 +5163,7 @@ async def get_dataset_run(
 
 
 @_normalize_tool_fields
-async def list_dataset_run_items(
+def list_dataset_run_items(
     ctx: Context,
     dataset_id: str = Field(..., description="Dataset ID that owns the run items"),
     run_name: str = Field(..., description="Dataset run name to list items from"),
@@ -5256,7 +5245,7 @@ async def list_dataset_run_items(
 
 
 @_normalize_tool_fields
-async def create_dataset_run_item(
+def create_dataset_run_item(
     ctx: Context,
     run_name: str = Field(..., description="Dataset run name to append this item to"),
     dataset_item_id: str = Field(..., description="Dataset item ID to include in the run"),
@@ -5335,7 +5324,7 @@ def _build_create_dataset_run_item_request(**kwargs: Any) -> Any:
 
 
 @_normalize_tool_fields
-async def delete_dataset_run(
+def delete_dataset_run(
     ctx: Context,
     dataset_name: str = Field(..., description="The name of the dataset that owns the run"),
     run_name: str = Field(..., description="The dataset run name to delete"),
@@ -5417,7 +5406,7 @@ async def delete_dataset_run(
 
 
 @_normalize_tool_fields
-async def list_annotation_queues(
+def list_annotation_queues(
     ctx: Context,
     page: int = Field(1, ge=1, description="Page number for pagination (starts at 1)"),
     limit: int = Field(50, ge=1, le=100, description="Items per page (max 100)"),
@@ -5442,7 +5431,7 @@ async def list_annotation_queues(
 
 
 @_normalize_tool_fields
-async def create_annotation_queue(
+def create_annotation_queue(
     ctx: Context,
     name: str = Field(..., description="Unique queue name"),
     description: str | None = Field(None, description="Optional queue description"),
@@ -5475,7 +5464,7 @@ async def create_annotation_queue(
 
 
 @_normalize_tool_fields
-async def get_annotation_queue(
+def get_annotation_queue(
     ctx: Context,
     queue_id: str = Field(..., description="Annotation queue ID"),
 ) -> ResponseDict:
@@ -5494,7 +5483,7 @@ async def get_annotation_queue(
 
 
 @_normalize_tool_fields
-async def list_annotation_queue_items(
+def list_annotation_queue_items(
     ctx: Context,
     queue_id: str = Field(..., description="Annotation queue ID"),
     page: int = Field(1, ge=1, description="Page number for pagination (starts at 1)"),
@@ -5526,7 +5515,7 @@ async def list_annotation_queue_items(
 
 
 @_normalize_tool_fields
-async def get_annotation_queue_item(
+def get_annotation_queue_item(
     ctx: Context,
     queue_id: str = Field(..., description="Annotation queue ID"),
     item_id: str = Field(..., description="Annotation queue item ID"),
@@ -5546,7 +5535,7 @@ async def get_annotation_queue_item(
 
 
 @_normalize_tool_fields
-async def create_annotation_queue_item(
+def create_annotation_queue_item(
     ctx: Context,
     queue_id: str = Field(..., description="Annotation queue ID"),
     object_id: str = Field(..., description="Object ID to enqueue"),
@@ -5577,7 +5566,7 @@ async def create_annotation_queue_item(
 
 
 @_normalize_tool_fields
-async def update_annotation_queue_item(
+def update_annotation_queue_item(
     ctx: Context,
     queue_id: str = Field(..., description="Annotation queue ID"),
     item_id: str = Field(..., description="Annotation queue item ID"),
@@ -5602,7 +5591,7 @@ async def update_annotation_queue_item(
 
 
 @_normalize_tool_fields
-async def delete_annotation_queue_item(
+def delete_annotation_queue_item(
     ctx: Context,
     queue_id: str = Field(..., description="Annotation queue ID"),
     item_id: str = Field(..., description="Annotation queue item ID"),
@@ -5656,7 +5645,7 @@ def _build_annotation_queue_assignment_request(user_id: str) -> Any:
 
 
 @_normalize_tool_fields
-async def create_annotation_queue_assignment(
+def create_annotation_queue_assignment(
     ctx: Context,
     queue_id: str = Field(..., description="Annotation queue ID"),
     user_id: str = Field(..., description="User ID to assign"),
@@ -5680,7 +5669,7 @@ async def create_annotation_queue_assignment(
 
 
 @_normalize_tool_fields
-async def delete_annotation_queue_assignment(
+def delete_annotation_queue_assignment(
     ctx: Context,
     queue_id: str = Field(..., description="Annotation queue ID"),
     user_id: str = Field(..., description="User ID to unassign"),
@@ -5814,7 +5803,7 @@ def _list_scores_v3(
 
 
 @_normalize_tool_fields
-async def list_scores_v2(
+def list_scores_v2(
     ctx: Context,
     page: int = Field(1, ge=1, description="Page number for pagination (starts at 1)"),
     limit: int = Field(50, ge=1, le=100, description="Items per page (max 100)"),
@@ -5980,7 +5969,7 @@ async def list_scores_v2(
 
 
 @_normalize_tool_fields
-async def get_score_v2(
+def get_score_v2(
     ctx: Context,
     score_id: str = Field(..., description="Score ID"),
 ) -> ResponseDict:
@@ -6049,7 +6038,7 @@ def _log_metrics_fallback_once() -> None:
 
 
 @_normalize_tool_fields
-async def query_metrics(
+def query_metrics(
     ctx: Context,
     view: Literal["observations", "scores-numeric", "scores-categorical"] = Field(
         ...,
@@ -6250,7 +6239,7 @@ async def query_metrics(
 
 
 @_normalize_tool_fields
-async def get_metrics_schema(ctx: Context, dummy: str = "") -> str:
+def get_metrics_schema(ctx: Context, dummy: str = "") -> str:
     """Get the query schema for the metrics API (views, dimensions, measures, aggregations).
 
     Companion to query_metrics: describes which views exist, the dimensions and measures
@@ -6348,7 +6337,6 @@ def app_factory(
     public_key: str | None,
     secret_key: str | None,
     host: str,
-    cache_size: int = 100,
     dump_dir: str | None = None,
     enabled_tools: set[str] | None = None,
     timeout: int = 30,
@@ -6361,7 +6349,6 @@ def app_factory(
         public_key: Langfuse public key
         secret_key: Langfuse secret key
         host: Langfuse API host URL
-        cache_size: Size of LRU caches
         dump_dir: Directory for full_json_file output mode
         enabled_tools: Tool groups to enable (default: all). Options: traces, observations, routing,
             sessions, exceptions, prompts, datasets, annotation_queues, scores, metrics, schema
@@ -6378,31 +6365,12 @@ def app_factory(
 
     @asynccontextmanager
     async def lifespan(server: MCPServer) -> AsyncIterator[MCPState]:
-        default_client: Langfuse | None = None
-        if public_key and secret_key:
-            init_params = inspect.signature(Langfuse.__init__).parameters
-            langfuse_kwargs: dict[str, Any] = {
-                "public_key": public_key,
-                "secret_key": secret_key,
-                "host": host,
-                "debug": False,
-                "flush_at": 0,
-                "flush_interval": None,
-            }
-            if "timeout" in init_params:
-                langfuse_kwargs["timeout"] = timeout
-            if "tracing_enabled" in init_params:
-                langfuse_kwargs["tracing_enabled"] = False
-            default_client = Langfuse(**langfuse_kwargs)
+        default_client = _create_client(public_key, secret_key, host, timeout) if public_key and secret_key else None
 
         state = MCPState(
             langfuse_client=default_client,
             host=host,
             timeout=timeout,
-            observation_cache=LRUCache(maxsize=cache_size),
-            file_to_observations_map=LRUCache(maxsize=cache_size),
-            exception_type_map=LRUCache(maxsize=cache_size),
-            exceptions_by_filepath=LRUCache(maxsize=cache_size),
             dump_dir=dump_dir,
             default_output_mode=default_output_mode,
         )
@@ -6541,14 +6509,13 @@ def main():
             enabled_tools = ALL_TOOL_GROUPS
 
     logger.info(
-        f"Starting MCP - host:{args.host} timeout:{args.timeout}s cache:{args.cache_size} "
+        f"Starting MCP - host:{args.host} timeout:{args.timeout}s "
         f"tools:{sorted(enabled_tools)} read_only:{args.read_only} default_output_mode:{args.default_output_mode}"
     )
     app = app_factory(
         public_key=args.public_key,
         secret_key=args.secret_key,
         host=args.host,
-        cache_size=args.cache_size,
         dump_dir=args.dump_dir,
         enabled_tools=enabled_tools,
         timeout=args.timeout,

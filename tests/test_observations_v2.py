@@ -300,7 +300,7 @@ def test_fetch_traces_excludes_roots_older_than_age(v4_state):
 
 
 def test_fetch_traces_include_observations_hydrates_from_v2(v4_state):
-    """Observations come from one v2 listing per trace, as snake_case rows."""
+    """Observations come from the v2 listing, as snake_case rows."""
     client = v4_state.langfuse_client
     _add_trace(client, "t_1", minutes=1)
 
@@ -310,6 +310,22 @@ def test_fetch_traces_include_observations_hydrates_from_v2(v4_state):
     assert {obs["id"] for obs in trace["observations"]} == {"t_1_root", "t_1_gen"}
     assert all(obs["trace_id"] == "t_1" and "start_time" in obs for obs in trace["observations"])
     assert client.api.legacy.observations_v1.last_get_kwargs is None
+
+
+def test_fetch_traces_reads_the_observations_of_all_traces_together(v4_state):
+    """Observations of a page of traces take one bulk request, not one request per trace."""
+    client = v4_state.langfuse_client
+    for number in range(5):
+        _add_trace(client, f"t_{number}", minutes=number)
+    _add_trace(client, "t_other", minutes=9, session_id="s_b")
+
+    result = _fetch_traces(v4_state, session_id="s_a", include_observations=True, output_mode="full_json_string")
+
+    traces = json.loads(result)
+    assert [(trace["id"], {obs["id"] for obs in trace["observations"]}) for trace in traces] == [
+        (f"t_{number}", {f"t_{number}_root", f"t_{number}_gen"}) for number in (4, 3, 2, 1, 0)
+    ]
+    assert len(client.api.observations.calls) == 2, "expected one trace listing and one bulk read of observations"
 
 
 def test_fetch_traces_metadata_filter_reaches_the_server(v4_state):
@@ -601,7 +617,7 @@ def test_get_user_sessions_covers_every_trace_in_the_window(v4_state):
 
 
 def test_session_traces_past_the_observation_limit_say_how_to_read_them(v4_state, monkeypatch):
-    """Observations cost one request per trace, so older traces carry a pointer to fetch_trace instead."""
+    """Observations are read only for the newest traces; older traces carry a pointer to fetch_trace instead."""
     from langfuse_mcp import __main__ as server
 
     monkeypatch.setattr(server, "SESSION_OBSERVATION_TRACES", 2, raising=False)

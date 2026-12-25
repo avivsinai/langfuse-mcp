@@ -20,12 +20,41 @@ which avoids the rot of version-coupled flags.
 
 from __future__ import annotations
 
+import atexit
 import importlib
 import inspect
 from collections.abc import Callable
 from typing import Any, Literal
 
 ObservationListMode = Literal["page", "cursor"]
+
+
+def forget_sdk_client(public_key: str) -> None:
+    """Make the next ``Langfuse(public_key=...)`` use its own secret key.
+
+    The SDK keeps one set of API clients per public key for the whole process and returns it
+    whatever secret key the caller passes. Without this, a wrong secret reads the project with
+    the right secret that somebody else sent before. Existing clients keep their own set.
+    """
+    from langfuse._client.resource_manager import LangfuseResourceManager
+
+    LangfuseResourceManager._instances.pop(public_key, None)
+
+
+def close_sdk_client(client: Any) -> None:
+    """Stop everything ``client`` runs in the background; its HTTP client stays open for a call still in progress.
+
+    The SDK's ``shutdown`` leaves the thread that refreshes the prompt cache running. The refresh manager
+    has its own ``shutdown``, but that waits for a refresh in progress, and the caller holds a lock that
+    every HTTP caller needs. So the thread is only told to end after its current refresh.
+    """
+    client.flush()
+    client.shutdown()
+    refresh = client._resources.prompt_cache._task_manager
+    atexit.unregister(refresh.shutdown)
+    for consumer in refresh._consumers:
+        consumer.pause()
+        refresh._queue.put(lambda: None)  # wakes an idle thread, which then sees the pause
 
 
 def resolve_request_model(category: str, module: str, name: str) -> Any:
