@@ -11,6 +11,7 @@ import threading
 from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
+import anyio
 import httpx
 import pytest
 
@@ -71,39 +72,6 @@ def _dummy_langfuse_server_params(host="https://cloud.langfuse.com", env=None):
     )
 
 
-async def run_get_schema_test():
-    """Run the get_data_schema tool with dummy credentials."""
-    async with graceful_mcp_client(_dummy_langfuse_server_params()) as client:
-        await client.list_tools()  # Pre-cache to avoid in-flight request during teardown
-        result = await client.call_tool("get_data_schema", {})
-
-        assert result is not None
-        assert hasattr(result, "content")
-
-        if result.content and len(result.content) > 0:
-            # Log what we received for debugging
-            logger.info(f"Received content: {result.content}")
-
-            if not result.content[0].text:
-                logger.warning("Received empty text response")
-                return {}
-
-            try:
-                schema_text = result.content[0].text
-                # Try to parse as JSON
-                schema_data = json.loads(schema_text)
-                assert isinstance(schema_data, dict)
-                return schema_data
-            except json.JSONDecodeError as e:
-                logger.warning(f"JSON decode error: {e}")
-                logger.warning(f"Response text: {schema_text}")
-                # Return empty dict to avoid failing the test in CI
-                return {}
-        else:
-            logger.warning("No content received in response")
-            return {}
-
-
 async def run_get_metrics_schema_test():
     """Run the get_metrics_schema tool over MCP stdio with dummy credentials."""
     async with graceful_mcp_client(_dummy_langfuse_server_params()) as client:
@@ -129,13 +97,8 @@ async def run_get_metrics_schema_test():
         assert "scores-categorical" in schema_text
         assert "p95" in schema_text
 
-
-@pytest.mark.asyncio
-async def test_get_data_schema():
-    """Test the get_data_schema tool."""
-    await run_get_schema_test()
-    # Don't assert anything about the schema data in CI
-    # This test is mainly to check that we can call the tool without errors
+        data_schema = await client.call_tool("get_data_schema", {})
+        assert "## Trace Schema" in data_schema.content[0].text
 
 
 @pytest.mark.asyncio
@@ -221,12 +184,14 @@ async def test_http_caller_reads_only_the_project_of_its_own_credentials(tmp_pat
                 return await client.call_tool("fetch_observation", {"observation_id": "obs"})
 
     try:
-        while server.poll() is None:
-            try:
-                socket.create_connection(("127.0.0.1", port)).close()
-                break
-            except ConnectionRefusedError:
-                await asyncio.sleep(0.05)
+        with anyio.fail_after(60):
+            while server.poll() is None:
+                try:
+                    socket.create_connection(("127.0.0.1", port)).close()
+                    break
+                except ConnectionRefusedError:
+                    await asyncio.sleep(0.05)
+        assert server.poll() is None, f"the server stopped at startup with exit code {server.returncode}"
         results = {who: await read_as(who) for who in ("pk-a:sk-a", "pk-a:wrong", "dummy_public_key:wrong")}
         parallel = await asyncio.gather(*(read_as(f"pk-{project}:sk-{project}") for project in "abab"))
     finally:
