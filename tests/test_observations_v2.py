@@ -8,6 +8,7 @@ Langfuse Cloud removes GET /traces, /traces/{id}, /sessions and the v1 /observat
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -334,6 +335,29 @@ def test_fetch_traces_reads_the_observations_of_all_traces_together(v4_state):
         (f"t_{number}", {f"t_{number}_root", f"t_{number}_gen"}) for number in (4, 3, 2, 1, 0)
     ]
     assert len(client.api.observations.calls) == 2, "expected one trace listing and one bulk read of observations"
+
+
+def test_fetch_traces_ignores_observations_of_other_traces(v4_state):
+    """A server that ignores the traceId filter also returns the rows of traces that were not asked for."""
+    client = v4_state.langfuse_client
+    _add_trace(client, "t_1", minutes=1)
+    _add_trace(client, "t_other", minutes=2, session_id="s_b")
+    serve = client.api.observations.get_many
+
+    @functools.wraps(serve)
+    def without_trace_filter(*, filter=None, **kwargs):
+        conditions = [condition for condition in json.loads(filter) if condition["column"] != "traceId"]
+        return serve(filter=json.dumps(conditions), **kwargs)
+
+    client.api.observations.get_many = without_trace_filter
+
+    try:
+        result = _fetch_traces(v4_state, session_id="s_a", include_observations=True)
+    except KeyError as exc:
+        pytest.fail(f"a row of another trace failed the whole call: KeyError {exc}")
+
+    [trace] = result["data"]
+    assert {obs["id"] for obs in trace["observations"]} == {"t_1_root", "t_1_gen"}
 
 
 def test_fetch_traces_metadata_filter_reaches_the_server(v4_state):

@@ -840,6 +840,11 @@ V2_TRACE_COST_FIELDS = "core,basic,usage"
 V2_SESSION_FIELDS = "core,basic"
 ERR_V2_PAGE_LIMIT = "ERR_LANGFUSE_V2_PAGE_LIMIT"
 ERR_V2_SCAN_LIMIT = "ERR_LANGFUSE_V2_SCAN_LIMIT"
+# Some tools that reach a scan limit, such as fetch_trace, have no parameter that makes the scan smaller.
+SCAN_LIMIT_ADVICE = (
+    "If this tool has an age or limit parameter, lower it. "
+    "Otherwise read page by page with fetch_traces, fetch_observations or list_dataset_run_items."
+)
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
 
@@ -1009,7 +1014,7 @@ def _v2_collect(method: Callable[..., Any], *, max_requests: int = V2_SCAN_MAX_R
         rows.extend(page_rows)
         if cursor is None:
             return rows
-    raise RuntimeError(f"{ERR_V2_SCAN_LIMIT}: stopped after {max_requests} requests with more rows remaining. Narrow the query and retry.")
+    raise RuntimeError(f"{ERR_V2_SCAN_LIMIT}: stopped after {max_requests} requests with more rows remaining. {SCAN_LIMIT_ADVICE}")
 
 
 def _v2_root(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1131,7 +1136,8 @@ def _embed_v2_observations(method: Callable[..., Any], traces: list[dict[str, An
             filters=[{"type": "stringOptions", "column": "traceId", "operator": "any of", "value": list(observations)}],
         )
         for row in rows:
-            if not _is_virtual_trace_root(row):
+            # A server that ignores the filter also returns other traces.
+            if row.get("trace_id") in observations and not _is_virtual_trace_root(row):
                 observations[row["trace_id"]].append(row)
         for trace in traces[start : start + OBSERVATION_TRACE_BATCH]:
             trace["observations"] = observations[trace["id"]]
@@ -1235,7 +1241,7 @@ def _list_traces(
                 break
         else:
             raise RuntimeError(
-                f"{ERR_V2_SCAN_LIMIT}: stopped after {V2_SCAN_MAX_REQUESTS} requests with more traces remaining. Narrow the query."
+                f"{ERR_V2_SCAN_LIMIT}: stopped after {V2_SCAN_MAX_REQUESTS} requests with more traces remaining. {SCAN_LIMIT_ADVICE}"
             )
         items = list(by_id.values())
         if include_observations:
@@ -1272,7 +1278,8 @@ def _list_observations(
     values at 200 characters by default. ``limit=None`` returns every match on v2, or raises at the request
     cap; the v1 route filters metadata after paging, so there it returns ``page`` at the largest page size.
     """
-    v2_method = _compat.get_observations_v2_method(langfuse_client)
+    # Without a limit v2 returns every match as page 1, so a later page means that v2 was not served.
+    v2_method = None if limit is None and page > 1 else _compat.get_observations_v2_method(langfuse_client)
     if v2_method is not None:
         conditions, metadata_rest = _v2_metadata_conditions(metadata)
         # The parent id has no documented filter column. No caller combines it with metadata.
@@ -1323,7 +1330,7 @@ def _list_observations(
     method, mode = list_method
 
     list_kwargs: dict[str, Any] = {
-        "limit": LEGACY_MAX_LIMIT if limit is None else limit or None,
+        "limit": LEGACY_MAX_LIMIT if limit is None else min(limit, LEGACY_MAX_LIMIT) or None,
         "name": name,
         "user_id": user_id,
         "type": obs_type,
@@ -1544,8 +1551,7 @@ def _scan_error_observations(
 
     raise ErrorScanLimitError(
         f"{ERR_ERROR_SCAN_LIMIT}: the error scan stopped after {ERROR_SCAN_MAX_REQUESTS} pages of "
-        f"{ERROR_SCAN_PAGE_SIZE} observations and more data remains. Narrow the age window or filter "
-        "by trace_id and retry."
+        f"{ERROR_SCAN_PAGE_SIZE} observations and more data remains. {SCAN_LIMIT_ADVICE}"
     )
 
 

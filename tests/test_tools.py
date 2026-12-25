@@ -522,11 +522,42 @@ def test_get_route_decision_walks_pages_on_the_legacy_route(state):
         start = (page - 1) * limit
         return FakePaginatedResponse(data=rows[start : start + limit], meta={"page": page, "total_pages": -(-len(rows) // limit)})
 
-    client.api.observations.get_many = get_many
+    v2_not_served = client.api.observations.get_many
+    v2_calls = []
+
+    @wraps(v2_not_served)
+    def count_v2_calls(**kwargs):
+        v2_calls.append(kwargs)
+        return v2_not_served(**kwargs)
+
+    client.api.observations.get_many = count_v2_calls
+    client.api.legacy.observations_v1.get_many = get_many
 
     result = asyncio.run(get_route_decision(FakeContext(state), decision_id="dec_low", age=10))
 
     assert result["metadata"]["found"] is True
+    assert len(v2_calls) == 1, "the v2 route answered 404 for the first page and was tried again"
+
+
+def test_summarize_route_decisions_default_limit_fits_the_legacy_route(state):
+    """The default limit of 200 is over the v1 maximum, so the legacy route is read in pages of 100."""
+    from langfuse_mcp.__main__ import summarize_route_decisions
+
+    client = state.langfuse_client
+    _seed_route_decision_observations(client)
+    limits = []
+
+    def get_many(*, page=None, limit=None, **kwargs):
+        limits.append(limit)
+        return FakePaginatedResponse(data=[client._store.observations["route_ok"].__dict__] * 100, meta={"page": page, "total_pages": 2})
+
+    client.api.legacy.observations_v1.get_many = get_many
+
+    result = asyncio.run(summarize_route_decisions(FakeContext(state), age=10))
+
+    assert limits == [100], "the v1 route rejects a limit over 100"
+    assert result["data"]["total_decisions"] == 100
+    assert result["metadata"]["next_page"] == 2
 
 
 def test_get_route_decision_returns_metadata_decision(observation_state):
