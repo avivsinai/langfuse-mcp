@@ -7,7 +7,7 @@ import inspect
 
 import pytest
 
-from tests.fakes import FakeContext, FakeDataset, FakeDatasetItem, FakeLangfuse, FakeLangfuseV4, FakePaginatedResponse
+from tests.fakes import FakeContext, FakeDataset, FakeDatasetItem, FakeLangfuseV4, FakePaginatedResponse, FakeSelfHostedLangfuse
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Tool Registration Test
@@ -58,10 +58,10 @@ def test_write_tools_defined():
 
 @pytest.fixture()
 def state(tmp_path):
-    """Return an MCPState instance using the fake client."""
+    """Return an MCPState whose server has no experiment reads, so the run tools use the legacy routes."""
     from langfuse_mcp.__main__ import MCPState
 
-    return MCPState(langfuse_client=FakeLangfuse(), dump_dir=str(tmp_path))
+    return MCPState(langfuse_client=FakeSelfHostedLangfuse(), dump_dir=str(tmp_path))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -324,16 +324,9 @@ def test_create_dataset_run_item_flushes_and_returns_submitted_metadata(state):
     assert result["metadata"]["submitted"] is True
     assert result["metadata"]["run_name"] == "baseline"
     assert result["metadata"]["dataset_item_id"] == item_id
-    assert state.langfuse_client.api.dataset_run_items.last_create_kwargs is not None
-    request = state.langfuse_client.api.dataset_run_items.last_create_kwargs["request"]
-    if isinstance(request, dict):
-        request_data = request
-    elif hasattr(request, "model_dump"):
-        request_data = request.model_dump(by_alias=False)
-    else:
-        request_data = request.dict(by_alias=False)
-    assert request_data["run_name"] == "baseline"
-    assert request_data["dataset_item_id"] == item_id
+    request = state.langfuse_client.api.dataset_run_items.last_create_kwargs
+    assert request["run_name"] == "baseline"
+    assert request["dataset_item_id"] == item_id
 
 
 def test_create_dataset_run_item_signature_matches_sdk_request_model():
@@ -346,8 +339,8 @@ def test_create_dataset_run_item_signature_matches_sdk_request_model():
     assert "created_at" not in params
 
 
-def test_create_dataset_run_item_supports_v4_direct_kwargs_shape(tmp_path):
-    """create_dataset_run_item should also support v4 clients that accept direct kwargs."""
+def test_create_dataset_run_item_passes_direct_kwargs(tmp_path):
+    """create_dataset_run_item passes exactly the submitted fields to the SDK."""
     from langfuse_mcp.__main__ import MCPState, create_dataset_run_item
 
     client = FakeLangfuseV4()

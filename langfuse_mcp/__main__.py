@@ -751,32 +751,10 @@ def _coerce_optional_datetime(value: Any, field_name: str) -> datetime | None:
     raise TypeError(f"Invalid type for '{field_name}': expected datetime or ISO8601 string")
 
 
-def _prompts_get(prompts_client: Any, *, name: str, **kwargs: Any) -> Any:
-    """Call prompts.get with the correct parameter name across SDK versions.
-
-    When signature inspection fails (``method_has_param`` returns ``None``),
-    fall back to the older ``name=`` shape — matching the prior behavior
-    before the helper was tri-state.
-    """
-    call_kwargs = dict(kwargs)
-    if _compat.method_has_param(prompts_client.get, "prompt_name") is True:
-        call_kwargs["prompt_name"] = name
-    else:
-        call_kwargs["name"] = name
-
-    return prompts_client.get(**call_kwargs)
-
-
-def _prompts_get_supports_resolve(prompts_client: Any) -> bool:
-    """Return True when the SDK's prompts.get accepts the ``resolve`` kwarg."""
-    return _compat.method_has_param(prompts_client.get, "resolve") is True
-
-
 _OBSERVATION_ALIAS_FIELDS: dict[str, str] = {
-    # Known observation-envelope camelCase aliases consumed by the error scan (Langfuse SDK
-    # v3 serializes models with by_alias=True; V2 rows are raw dicts). Normalized once at
-    # the scan boundary so dedupe and record building see snake_case. Arbitrary metadata
-    # keys are left untouched.
+    # Known observation-envelope camelCase aliases consumed by the error scan (V2 rows are
+    # raw dicts). Normalized once at the scan boundary so dedupe and record building see
+    # snake_case. Arbitrary metadata keys are left untouched.
     "traceId": "trace_id",
     "startTime": "start_time",
     "statusMessage": "status_message",
@@ -992,17 +970,10 @@ def _v2_request(
     if filters:
         kwargs["filter"] = json.dumps(filters)
 
-    request_options: dict[str, Any] = {}
     if expand_metadata:
-        if _compat.method_has_param(method, "expand_metadata") is True:
-            kwargs["expand_metadata"] = expand_metadata
-        else:
-            # SDK 3.11.2's cursor route has no first-class expand_metadata parameter.
-            request_options["additional_query_parameters"] = {"expandMetadata": expand_metadata}
-    if timeout_seconds is not None:
-        request_options["timeout_in_seconds"] = timeout_seconds
-    if request_options and _compat.method_has_param(method, "request_options") is True:
-        kwargs["request_options"] = request_options
+        kwargs["expand_metadata"] = expand_metadata
+    if timeout_seconds is not None and _compat.method_has_param(method, "request_options") is True:
+        kwargs["request_options"] = {"timeout_in_seconds": timeout_seconds}
 
     items, pagination = _extract_items_from_response(method(**kwargs))
     next_cursor = pagination.get("cursor")
@@ -1392,8 +1363,7 @@ def _list_observations(
 def _get_observation(langfuse_client: Any, observation_id: str) -> Any:
     """Fetch a single observation via an ``id`` filter on Observations API v2.
 
-    v2 has no single-observation getter. Where v2 is not served, precedence is
-    v3 -> v4 legacy_v1 -> top-level shim.
+    v2 has no single-observation getter. Where v2 is not served, SDK 4's legacy v1 getter is used.
     """
     v2_method = _compat.get_observations_v2_method(langfuse_client)
     if v2_method is not None:
@@ -1416,7 +1386,7 @@ def _get_observation(langfuse_client: Any, observation_id: str) -> Any:
                 return rows[0]
             raise RuntimeError(f"ERR_LANGFUSE_OBSERVATION_NOT_FOUND: no observation with id {observation_id}")
 
-    fetcher = _compat.get_observations_single_fetcher(langfuse_client)
+    fetcher = _compat.get_sdk_method(langfuse_client, "legacy.observations_v1.get")
     if fetcher is None:
         raise RuntimeError("Unsupported Langfuse client: no observation getter available")
     return fetcher(observation_id)
@@ -1435,61 +1405,18 @@ class ErrorScanLimitError(RuntimeError):
 def _error_scan_list_method(langfuse_client: Any) -> tuple[Callable[..., Any], str]:
     """Select the listing callable for the internal error scan.
 
-    Prefers the cursor-based V2 endpoint (v3 ``api.observations_v_2`` or v4
-    ``api.observations``); falls back to the page-based V1 route only when no cursor
-    capability exists (or the endpoint answers 404/405). Auth errors, timeouts, and other
+    Prefers the cursor-based V2 endpoint; falls back to the page-based V1 route only when no
+    cursor capability exists (or the endpoint answers 404/405). Auth errors, timeouts, and other
     failures propagate — never silently truncated.
     """
-    api = getattr(langfuse_client, "api", None)
-    if api is not None:
-        # v3-style cursor namespace first (absent on v4, where cursor lives on api.observations).
-        obs_v2 = getattr(api, "observations_v_2", None)
-        cursor_method_v2 = getattr(obs_v2, "get_many", None) if obs_v2 is not None else None
-        if cursor_method_v2 is not None and _compat.method_has_param(cursor_method_v2, "cursor") is True:
-            return cursor_method_v2, "cursor"
+    cursor_method = _compat.get_sdk_method(langfuse_client, "observations.get_many")
+    if cursor_method is not None and _compat.method_has_param(cursor_method, "cursor") is True:
+        return cursor_method, "cursor"
 
-        observations = getattr(api, "observations", None)
-        cursor_method = getattr(observations, "get_many", None) if observations is not None else None
-        if cursor_method is not None and _compat.method_has_param(cursor_method, "cursor") is True:
-            return cursor_method, "cursor"
-
-        legacy = getattr(api, "legacy", None)
-        legacy_v1 = getattr(legacy, "observations_v1", None) if legacy is not None else None
-        page_method = getattr(legacy_v1, "get_many", None) if legacy_v1 is not None else None
-        if page_method is not None and _compat.method_has_param(page_method, "page") is True:
-            return page_method, "page"
-
-    page_shim = _compat.get_observations_list_method(langfuse_client)
-    if page_shim is None:
+    page_route = _compat.get_observations_list_method(langfuse_client)
+    if page_route is None:
         raise RuntimeError("Unsupported Langfuse client: no observation listing method available")
-    return page_shim
-
-
-def _error_scan_page_fallback(langfuse_client: Any, cursor_method: Callable[..., Any]) -> Callable[..., Any] | None:
-    """Resolve a confirmed page-mode listing route for cursor->page fallback, or None.
-
-    The cursor method itself may BE the page-capable surface on some SDK shapes, so it is
-    excluded from the candidates. Order matches ``get_observations_list_method`` page
-    precedence: v3 ``api.observations.get_many`` (page), then v4 ``legacy.observations_v1``.
-    """
-    api = getattr(langfuse_client, "api", None)
-    candidates: list[Callable[..., Any]] = []
-    if api is not None:
-        observations = getattr(api, "observations", None)
-        get_many = getattr(observations, "get_many", None) if observations is not None else None
-        if get_many is not None:
-            candidates.append(get_many)
-        legacy = getattr(api, "legacy", None)
-        legacy_v1 = getattr(legacy, "observations_v1", None) if legacy is not None else None
-        legacy_get_many = getattr(legacy_v1, "get_many", None) if legacy_v1 is not None else None
-        if legacy_get_many is not None:
-            candidates.append(legacy_get_many)
-    for candidate in candidates:
-        if candidate == cursor_method:
-            continue
-        if _compat.method_has_param(candidate, "page") is True:
-            return candidate
-    return None
+    return page_route
 
 
 def _error_scan_request(
@@ -1504,7 +1431,7 @@ def _error_scan_request(
     """Issue one scan request and normalize the response.
 
     Requests core/basic/metadata field groups plus metadata expansion of the known
-    top-level keys when the endpoint supports ``fields``/``expand_metadata`` (V2).
+    top-level keys in cursor mode (V2).
     """
     kwargs: dict[str, Any] = {}
     if from_start_time is not None:
@@ -1519,14 +1446,7 @@ def _error_scan_request(
         kwargs["cursor"] = cursor_or_page
         if _compat.method_has_param(method, "fields") is True:
             kwargs["fields"] = "core,basic,metadata"
-        if _compat.method_has_param(method, "expand_metadata") is True:
-            kwargs["expand_metadata"] = _OBSERVATION_EXPAND_METADATA
-        elif _compat.method_has_param(method, "request_options") is True:
-            # SDK 3.11.2's V2 cursor route has fields but no first-class expand_metadata
-            # parameter; its transport merges request_options.additional_query_parameters
-            # into the query string, so forward expandMetadata explicitly rather than
-            # silently scanning with truncated metadata.
-            kwargs["request_options"] = {"additional_query_parameters": {"expandMetadata": _OBSERVATION_EXPAND_METADATA}}
+        kwargs["expand_metadata"] = _OBSERVATION_EXPAND_METADATA
     else:
         kwargs["limit"] = ERROR_SCAN_PAGE_SIZE
         kwargs["page"] = cursor_or_page
@@ -1594,13 +1514,11 @@ def _scan_error_observations(
         except Exception as exc:
             status = getattr(exc, "status_code", None)
             if mode == "cursor" and status in (404, 405):
-                # Switch only to a CONFIRMED page-mode route (signature-verified page
-                # candidate, resolved independently of the cursor choice so a v3 cursor
-                # client can fall back to v3's page route). If none exists, propagate the
-                # original error. No repeated cursor fallback.
-                page_fallback = _error_scan_page_fallback(langfuse_client, method)
-                if page_fallback is not None:
-                    method, mode = page_fallback, "page"
+                # Switch only to a CONFIRMED (signature-verified) page-mode route. If none
+                # exists, propagate the original error. No repeated cursor fallback.
+                fallback = _compat.get_observations_list_method(langfuse_client)
+                if fallback is not None and fallback[1] == "page":
+                    method, mode = fallback
                     cursor_or_page = 1
                     continue
             raise
@@ -2577,7 +2495,6 @@ def fetch_traces(
             else:
                 tags_list = [tags]
 
-        # Use the resource-style API when available (Langfuse v3) with fallback to v2 helpers
         trace_items, pagination = _list_traces(
             _resolve_client(state, ctx),
             limit=limit,
@@ -4102,8 +4019,7 @@ def get_prompt_unresolved(
 ) -> ResponseDict:
     """Fetch a specific prompt by name WITHOUT resolving dependencies.
 
-    Returns raw prompt content with dependency tags intact (e.g., @@@langfusePrompt:name=xxx@@@) when
-    the SDK supports resolve=false. Otherwise returns the resolved prompt and marks metadata.resolved=True.
+    Returns raw prompt content with dependency tags intact (e.g., @@@langfusePrompt:name=xxx@@@).
     Useful for analyzing prompt composition and debugging dependency chains.
 
     Args:
@@ -4132,23 +4048,7 @@ def get_prompt_unresolved(
         if version:
             api_kwargs["version"] = version
 
-        # Access the prompts API directly.
-        if not hasattr(_resolve_client(state, ctx), "api") or not hasattr(_resolve_client(state, ctx).api, "prompts"):
-            raise RuntimeError("Langfuse SDK does not expose prompts.get; upgrade the SDK to use this tool.")
-        if not hasattr(_resolve_client(state, ctx).api.prompts, "get"):
-            raise RuntimeError("Langfuse SDK does not expose prompts.get; upgrade the SDK to use this tool.")
-        supports_resolve = _prompts_get_supports_resolve(_resolve_client(state, ctx).api.prompts)
-        try:
-            if supports_resolve:
-                prompt_response = _prompts_get(_resolve_client(state, ctx).api.prompts, name=name, resolve=False, **api_kwargs)
-            else:
-                prompt_response = _prompts_get(_resolve_client(state, ctx).api.prompts, name=name, **api_kwargs)
-        except TypeError as e:
-            msg = str(e)
-            if "resolve" in msg or "unexpected keyword" in msg:
-                logger.error("Langfuse SDK does not support resolve=false for prompts.get; cannot fetch unresolved prompt")
-                raise RuntimeError("Langfuse SDK does not support resolve=false for prompts.get; upgrade the SDK to use this tool.") from e
-            raise
+        prompt_response = _resolve_client(state, ctx).api.prompts.get(prompt_name=name, resolve=False, **api_kwargs)
 
         if prompt_response is None:
             label_msg = f" with label '{label}'" if label else ""
@@ -4158,12 +4058,8 @@ def get_prompt_unresolved(
         # Convert to dict
         raw_prompt = _sdk_object_to_python(prompt_response)
 
-        resolved = not supports_resolve
-        if resolved:
-            logger.warning("Prompt resolve=false is not supported by the SDK; returning resolved prompt content.")
-
-        logger.info(f"Retrieved prompt '{name}' (version={raw_prompt.get('version')}, resolved={resolved})")
-        return {"data": raw_prompt, "metadata": {"found": True, "resolved": resolved}}
+        logger.info(f"Retrieved unresolved prompt '{name}' (version={raw_prompt.get('version')})")
+        return {"data": raw_prompt, "metadata": {"found": True, "resolved": False}}
 
     except Exception as e:
         logger.error(f"Error fetching unresolved prompt '{name}': {e}")
@@ -4428,62 +4324,7 @@ def update_prompt_labels(
             raise ValueError("labels must be a list of strings")
         labels_list = list(labels or [])
 
-        def _merge_labels(existing: list[str], additions: list[str]) -> list[str]:
-            return list(dict.fromkeys([*additions, *existing]))
-
-        def _get_existing_labels() -> list[str]:
-            try:
-                if hasattr(_resolve_client(state, ctx), "get_prompt"):
-                    prompt_obj = _resolve_client(state, ctx).get_prompt(name=name, version=version)
-                elif hasattr(_resolve_client(state, ctx), "api") and hasattr(_resolve_client(state, ctx).api, "prompts"):
-                    prompt_obj = _prompts_get(_resolve_client(state, ctx).api.prompts, name=name, version=version)
-                else:
-                    prompt_obj = None
-            except Exception as exc:
-                logger.warning(f"Unable to fetch existing labels for prompt '{name}' version {version}: {exc}")
-                prompt_obj = None
-
-            if prompt_obj is None:
-                return []
-
-            if isinstance(prompt_obj, dict):
-                existing = prompt_obj.get("labels") or []
-            else:
-                existing = getattr(prompt_obj, "labels", []) or []
-            return list(existing)
-
-        def _try_update(update_fn: Any) -> Any | None:
-            try:
-                return update_fn(name=name, version=version, new_labels=labels_list)
-            except TypeError:
-                pass
-            try:
-                return update_fn(name=name, version=version, newLabels=labels_list)
-            except TypeError:
-                pass
-            merged = _merge_labels(_get_existing_labels(), labels_list)
-            try:
-                return update_fn(name=name, version=version, labels=merged)
-            except TypeError:
-                return None
-
-        updated_prompt = None
-        if hasattr(_resolve_client(state, ctx), "update_prompt"):
-            updated_prompt = _try_update(_resolve_client(state, ctx).update_prompt)
-        elif hasattr(_resolve_client(state, ctx), "api"):
-            api = _resolve_client(state, ctx).api
-            for attr in ("prompt_version", "promptVersion", "prompt_versions", "promptVersions"):
-                if not hasattr(api, attr):
-                    continue
-                updater = getattr(api, attr)
-                if not hasattr(updater, "update"):
-                    continue
-                updated_prompt = _try_update(updater.update)
-                if updated_prompt is not None:
-                    break
-
-        if updated_prompt is None:
-            raise RuntimeError("Langfuse SDK does not expose a prompt label update method; upgrade the SDK to use this tool.")
+        updated_prompt = _resolve_client(state, ctx).update_prompt(name=name, version=version, new_labels=labels_list)
 
         result = {
             "name": getattr(updated_prompt, "name", name),
@@ -4796,11 +4637,6 @@ def create_dataset(
         if metadata is not None:
             kwargs["metadata"] = metadata
 
-        # Both supported SDKs (v3 ≥3.11.2, v4 ≥4.0.0) expose the top-level
-        # ``Langfuse.create_dataset`` shortcut, so we don't ship a v3/v4 fallback
-        # for ``api.datasets.create`` that would never run in practice.
-        if not hasattr(_resolve_client(state, ctx), "create_dataset"):
-            raise RuntimeError("Unsupported Langfuse client: missing top-level create_dataset() shortcut")
         dataset = _resolve_client(state, ctx).create_dataset(**kwargs)
 
         result = _sdk_object_to_python(dataset)
@@ -4876,11 +4712,6 @@ def create_dataset_item(
         if status is not None:
             kwargs["status"] = status
 
-        # As with create_dataset above, both supported SDKs expose the top-level
-        # ``Langfuse.create_dataset_item`` shortcut, so the api-level fallback
-        # would never run for any supported client.
-        if not hasattr(_resolve_client(state, ctx), "create_dataset_item"):
-            raise RuntimeError("Unsupported Langfuse client: missing top-level create_dataset_item() shortcut")
         item = _resolve_client(state, ctx).create_dataset_item(**kwargs)
 
         result = _sdk_object_to_python(item)
@@ -5281,11 +5112,7 @@ def create_dataset_run_item(
 
         client = _resolve_client(state, ctx)
         try:
-            response = _compat.call_with_request_or_kwargs(
-                _legacy_route(client, "dataset_run_items.create"),
-                lambda: _build_create_dataset_run_item_request(**body_kwargs),
-                **body_kwargs,
-            )
+            response = _legacy_route(client, "dataset_run_items.create")(**body_kwargs)
         except Exception as exc:
             if _route_missing(exc):
                 raise RuntimeError(
@@ -5312,15 +5139,6 @@ def create_dataset_run_item(
     except Exception as e:
         logger.error(f"Error creating dataset run item for run '{run_name}' item '{dataset_item_id}': {e}")
         raise
-
-
-def _build_create_dataset_run_item_request(**kwargs: Any) -> Any:
-    """Construct the v3 ``CreateDatasetRunItemRequest`` body for dataset-run item writes."""
-    return _compat.resolve_request_model(
-        "dataset_run_items",
-        "create_dataset_run_item_request",
-        "CreateDatasetRunItemRequest",
-    )(**kwargs)
 
 
 @_normalize_tool_fields
@@ -5441,19 +5259,11 @@ def create_annotation_queue(
     state = cast(MCPState, ctx.request_context.lifespan_context)
     try:
         description = _normalize_field_default(description)
-        # Both v3 (CreateAnnotationQueueRequest) and v4 (api.annotation_queues.create_queue)
-        # treat score_config_ids as a required list — passing None triggers a Pydantic
-        # validation error. Coerce omissions to [] so the MCP-level "optional" semantics
-        # don't leak through to the SDK call.
-        score_config_ids = _normalize_field_default(score_config_ids) or []
+        score_config_ids = _normalize_field_default(score_config_ids)
 
-        method = _resolve_client(state, ctx).api.annotation_queues.create_queue
-        queue = _compat.call_with_request_or_kwargs(
-            method,
-            lambda: _build_create_annotation_queue_request(name=name, description=description, score_config_ids=score_config_ids),
-            name=name,
-            description=description,
-            score_config_ids=score_config_ids,
+        # The SDK requires score_config_ids to be a list, so an omitted value becomes [].
+        queue = _resolve_client(state, ctx).api.annotation_queues.create_queue(
+            name=name, description=description, score_config_ids=score_config_ids or []
         )
         result = _sdk_object_to_python(queue)
         logger.info(f"Created annotation queue '{name}' (id={result.get('id')})")
@@ -5550,13 +5360,7 @@ def create_annotation_queue_item(
         if status is not None:
             body_kwargs["status"] = status
 
-        method = _resolve_client(state, ctx).api.annotation_queues.create_queue_item
-        item = _compat.call_with_request_or_kwargs(
-            method,
-            lambda: _build_create_annotation_queue_item_request(**body_kwargs),
-            path_kwargs={"queue_id": queue_id},
-            **body_kwargs,
-        )
+        item = _resolve_client(state, ctx).api.annotation_queues.create_queue_item(queue_id=queue_id, **body_kwargs)
         result = _sdk_object_to_python(item)
         logger.info(f"Created annotation queue item '{result.get('id')}' in queue '{queue_id}'")
         return {"data": result, "metadata": {"created": True, "queue_id": queue_id, "item_id": result.get("id")}}
@@ -5575,12 +5379,8 @@ def update_annotation_queue_item(
     """Update the status of an annotation queue item."""
     state = cast(MCPState, ctx.request_context.lifespan_context)
     try:
-        method = _resolve_client(state, ctx).api.annotation_queues.update_queue_item
-        item = _compat.call_with_request_or_kwargs(
-            method,
-            lambda: _build_update_annotation_queue_item_request(status=status),
-            path_kwargs={"queue_id": queue_id, "item_id": item_id},
-            status=status,
+        item = _resolve_client(state, ctx).api.annotation_queues.update_queue_item(
+            queue_id=queue_id, item_id=item_id, status=cast(Any, status)
         )
         result = _sdk_object_to_python(item)
         logger.info(f"Updated annotation queue item '{item_id}' in queue '{queue_id}'")
@@ -5608,42 +5408,6 @@ def delete_annotation_queue_item(
         raise
 
 
-def _build_create_annotation_queue_request(*, name: str, description: str | None, score_config_ids: list[str] | None) -> Any:
-    """Construct the v3 ``CreateAnnotationQueueRequest`` body for queue create writes."""
-    return _compat.resolve_request_model(
-        "annotation_queues",
-        "create_annotation_queue_request",
-        "CreateAnnotationQueueRequest",
-    )(name=name, description=description, score_config_ids=score_config_ids)
-
-
-def _build_create_annotation_queue_item_request(**kwargs: Any) -> Any:
-    """Construct the v3 ``CreateAnnotationQueueItemRequest`` body for queue-item create writes."""
-    return _compat.resolve_request_model(
-        "annotation_queues",
-        "create_annotation_queue_item_request",
-        "CreateAnnotationQueueItemRequest",
-    )(**kwargs)
-
-
-def _build_update_annotation_queue_item_request(*, status: str) -> Any:
-    """Construct the v3 ``UpdateAnnotationQueueItemRequest`` body for queue-item update writes."""
-    return _compat.resolve_request_model(
-        "annotation_queues",
-        "update_annotation_queue_item_request",
-        "UpdateAnnotationQueueItemRequest",
-    )(status=status)
-
-
-def _build_annotation_queue_assignment_request(user_id: str) -> Any:
-    """Construct the v3 ``AnnotationQueueAssignmentRequest`` body for assignment writes."""
-    return _compat.resolve_request_model(
-        "annotation_queues",
-        "annotation_queue_assignment_request",
-        "AnnotationQueueAssignmentRequest",
-    )(user_id=user_id)
-
-
 @_normalize_tool_fields
 def create_annotation_queue_assignment(
     ctx: Context,
@@ -5653,13 +5417,7 @@ def create_annotation_queue_assignment(
     """Assign a user to an annotation queue."""
     state = cast(MCPState, ctx.request_context.lifespan_context)
     try:
-        method = _resolve_client(state, ctx).api.annotation_queues.create_queue_assignment
-        response = _compat.call_with_request_or_kwargs(
-            method,
-            lambda: _build_annotation_queue_assignment_request(user_id),
-            path_kwargs={"queue_id": queue_id},
-            user_id=user_id,
-        )
+        response = _resolve_client(state, ctx).api.annotation_queues.create_queue_assignment(queue_id=queue_id, user_id=user_id)
         result = _sdk_object_to_python(response) if response else {}
         logger.info(f"Assigned user '{user_id}' to annotation queue '{queue_id}'")
         return {"data": result, "metadata": {"created": True, "queue_id": queue_id, "user_id": user_id}}
@@ -5677,13 +5435,7 @@ def delete_annotation_queue_assignment(
     """Unassign a user from an annotation queue."""
     state = cast(MCPState, ctx.request_context.lifespan_context)
     try:
-        method = _resolve_client(state, ctx).api.annotation_queues.delete_queue_assignment
-        response = _compat.call_with_request_or_kwargs(
-            method,
-            lambda: _build_annotation_queue_assignment_request(user_id),
-            path_kwargs={"queue_id": queue_id},
-            user_id=user_id,
-        )
+        response = _resolve_client(state, ctx).api.annotation_queues.delete_queue_assignment(queue_id=queue_id, user_id=user_id)
         result = _sdk_object_to_python(response) if response else {}
         logger.info(f"Removed user '{user_id}' assignment from annotation queue '{queue_id}'")
         return {"data": result, "metadata": {"deleted": True, "queue_id": queue_id, "user_id": user_id}}

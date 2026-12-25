@@ -15,7 +15,15 @@ from typing import Any
 
 import pytest
 
-from tests.fakes import FakeContext, FakeLangfuse, FakeLangfuseV4, FakeObservation, FakeTrace, _ObservationsV4API, _v2_condition_matches
+from tests.fakes import (
+    FakeContext,
+    FakeLangfuseV4,
+    FakeObservation,
+    FakeSelfHostedLangfuse,
+    FakeTrace,
+    _ObservationsV4API,
+    _v2_condition_matches,
+)
 
 T0 = datetime.now(timezone.utc) - timedelta(minutes=10)
 
@@ -559,7 +567,7 @@ def test_get_session_details_covers_the_whole_session_on_the_legacy_route(tmp_pa
     """The legacy route serves at most 100 traces per page, so the tool walks its pages."""
     from langfuse_mcp.__main__ import MCPState, get_session_details
 
-    client = FakeLangfuse()
+    client = FakeSelfHostedLangfuse()
     rows = [
         {"id": f"t_{number}", "session_id": "s_long", "timestamp": (T0 - timedelta(minutes=number)).isoformat()} for number in range(120)
     ]
@@ -582,7 +590,7 @@ def test_get_session_details_counts_a_trace_once_when_legacy_pages_shift(tmp_pat
     """A trace that arrives between two page requests moves the last row of page 1 to page 2."""
     from langfuse_mcp.__main__ import MCPState, get_session_details
 
-    client = FakeLangfuse()
+    client = FakeSelfHostedLangfuse()
     rows = [
         {"id": f"t_{number}", "session_id": "s_long", "timestamp": (T0 - timedelta(minutes=number)).isoformat()} for number in range(120)
     ]
@@ -694,22 +702,6 @@ def test_other_v2_errors_propagate_without_a_fallback(v4_state, monkeypatch):
     assert client.api.trace.last_list_kwargs is None
 
 
-def test_sdk_v3_cursor_route_with_filter_is_used(tmp_path):
-    """SDK 3.11.2+ exposes v2 as ``api.observations_v_2`` (with ``filter``); it is preferred there too."""
-    from langfuse_mcp.__main__ import MCPState
-
-    client = FakeLangfuse()
-    client.api.observations_v_2 = _ObservationsV4API(client._store)
-    _add_trace(client, "fresh", minutes=1)
-    state = MCPState(langfuse_client=client, dump_dir=str(tmp_path))
-
-    result = _fetch_traces(state)
-
-    assert [trace["id"] for trace in result["data"]] == ["fresh"]
-    assert client.api.observations_v_2.calls
-    assert client.api.trace.last_list_kwargs is None
-
-
 def test_normalize_v2_row_snake_cases_keys_and_parses_json_io():
     """v2 rows get the snake_case keys and parsed IO the v1 SDK models produced."""
     from langfuse_mcp.__main__ import _normalize_v2_row
@@ -748,5 +740,5 @@ def test_get_observations_v2_method_needs_cursor_and_filter():
     assert (
         _compat.get_observations_v2_method(SimpleNamespace(api=SimpleNamespace(observations=SimpleNamespace(get_many=cursor_only)))) is None
     )
-    v3_shape = SimpleNamespace(api=SimpleNamespace(observations_v_2=SimpleNamespace(get_many=cursor_and_filter)))
-    assert _compat.get_observations_v2_method(v3_shape) is cursor_and_filter
+    v2_shape = SimpleNamespace(api=SimpleNamespace(observations=SimpleNamespace(get_many=cursor_and_filter)))
+    assert _compat.get_observations_v2_method(v2_shape) is cursor_and_filter

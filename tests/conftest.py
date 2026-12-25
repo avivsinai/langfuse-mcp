@@ -7,7 +7,7 @@ import types
 
 import pytest
 
-from tests.fakes import FakeLangfuse
+from tests.fakes import FakeLangfuseV4
 
 
 @pytest.fixture(autouse=True)
@@ -15,7 +15,7 @@ def patch_dependencies(monkeypatch: pytest.MonkeyPatch):
     """Provide fake `langfuse` and `mcp.server.mcpserver` modules for tests."""
     # Fake langfuse module with Langfuse class
     langfuse_mod = types.ModuleType("langfuse")
-    langfuse_mod.Langfuse = FakeLangfuse
+    langfuse_mod.Langfuse = FakeLangfuseV4
     sys.modules.setdefault("langfuse", langfuse_mod)
 
     # Minimal mcp.server.mcpserver with Context and MCPServer used at import time
