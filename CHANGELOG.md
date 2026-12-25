@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `fetch_traces`, `fetch_observations`, and the route-decision tools report `next_page` on servers without the v2 API.
 - The error for a malformed `Authorization` header no longer repeats the header value, which can be the secret key when the `Basic` scheme is missing.
 - `list_prompts` returns `lastUpdatedAt` and `lastConfig`. Both were always `null` with the real SDK, whose models name them `last_updated_at` and `last_config`.
-- `summarize_route_decisions` works with its default `limit` of 200 on servers without the v2 API. The v1 route takes at most 100 rows per page, so there `fetch_observations` and the route-decision tools read 100 and report `next_page`.
+- On servers without the v2 API, `fetch_observations` and the route-decision tools ask for at most 100 rows per page and report `next_page`, also when `limit` is higher. `summarize_route_decisions` sent its default `limit` of 200 to the v1 route.
 - The error for a scan that reaches its request limit no longer tells you to narrow a query in tools without a parameter for that, such as `fetch_trace` and `get_session_details`. It names the tools that read page by page.
 
 ## [0.14.0] - 2026-10-25
