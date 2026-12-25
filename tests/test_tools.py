@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import wraps
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -376,8 +380,105 @@ def test_find_route_decisions_filters_on_metadata_contract(observation_state):
     assert result["data"][0]["provider"] == "canva"
 
     namespace = _observation_list_fake(observation_state.langfuse_client)
-    assert namespace.last_get_many_kwargs is not None
-    assert namespace.last_get_many_kwargs["type"] == "SPAN"
+    call = namespace.last_get_many_kwargs
+    assert call is not None
+    if "filter" in call:
+        assert {"type": "string", "column": "type", "operator": "=", "value": "SPAN"} in json.loads(call["filter"])
+    else:
+        assert call["type"] == "SPAN"
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("find_route_decisions", {}),
+        ("get_route_decision", {"decision_id": "dec_low"}),
+        ("summarize_route_decisions", {}),
+        ("find_low_confidence_route_decisions", {}),
+    ],
+)
+def test_route_tools_read_the_project_of_the_caller(tmp_path, tool_name, arguments):
+    """An HTTP caller's Authorization header selects the project, not the server's startup credentials."""
+    from langfuse_mcp import __main__ as server
+
+    default_client, caller_client = FakeLangfuseV4(), FakeLangfuseV4()
+    _seed_route_decision_observations(caller_client)
+    state = server.MCPState(langfuse_client=default_client, dump_dir=str(tmp_path))
+    state.project_clients[("pk-caller", "sk-caller")] = caller_client
+    ctx = FakeContext(state)
+    header = "Basic " + base64.b64encode(b"pk-caller:sk-caller").decode()
+    ctx.request_context.request = SimpleNamespace(headers={"authorization": header})
+
+    asyncio.run(getattr(server, tool_name)(ctx, **arguments))
+
+    assert default_client.api.observations.calls == []
+    assert len(caller_client.api.observations.calls) == 1
+
+
+def test_route_decision_is_found_behind_newer_spans(tmp_path):
+    """The server applies the metadata conditions, so newer unrelated spans cannot push a decision off the page."""
+    from langfuse_mcp.__main__ import MCPState, find_route_decisions, get_route_decision
+
+    client = FakeLangfuseV4()
+    _seed_route_decision_observations(client)
+    now = datetime.now(timezone.utc)
+    for number in range(60):
+        client._store.observations[f"newer_{number}"] = FakeObservation(
+            id=f"newer_{number}", trace_id="trace_other", type="SPAN", name="work", status="SUCCEEDED", start_time=now, end_time=now
+        )
+    other = client._store.observations["route_ok"]
+    client._store.observations["route_other"] = replace(other, id="route_other", trace_id="trace_other")
+    ctx = FakeContext(MCPState(langfuse_client=client, dump_dir=str(tmp_path)))
+
+    fetched = asyncio.run(get_route_decision(ctx, decision_id="dec_low", age=10))
+    listed = asyncio.run(find_route_decisions(ctx, trace_id="trace_route", decision_id="dec_ok", age=10))
+
+    assert fetched["metadata"]["found"] is True
+    assert [decision["observation_id"] for decision in listed["data"]] == ["route_ok"]
+
+
+def test_get_route_decision_follows_empty_v2_pages_once(tmp_path):
+    """A v2 page can be empty while a cursor is present; each cursor is requested one time."""
+    from langfuse_mcp.__main__ import MCPState, get_route_decision
+
+    client = FakeLangfuseV4()
+    _seed_route_decision_observations(client)
+    serve = client.api.observations.get_many
+    cursors = []
+
+    @wraps(serve)
+    def get_many(*, cursor=None, **kwargs):
+        cursors.append(cursor)
+        position = int(cursor or 0)
+        return serve(**kwargs) if position == 3 else FakePaginatedResponse(data=[], meta={"cursor": str(position + 1)})
+
+    client.api.observations.get_many = get_many
+    ctx = FakeContext(MCPState(langfuse_client=client, dump_dir=str(tmp_path)))
+
+    result = asyncio.run(get_route_decision(ctx, decision_id="dec_low", age=10))
+
+    assert result["metadata"]["found"] is True
+    assert cursors == [None, "1", "2", "3"]
+
+
+def test_get_route_decision_walks_pages_on_the_legacy_route(state):
+    """The legacy v1 route has no metadata filter, so the tool reads further pages until it finds the decision."""
+    from langfuse_mcp.__main__ import get_route_decision
+
+    client = state.langfuse_client
+    _seed_route_decision_observations(client)
+    rows = [client._store.observations["obs_1"].__dict__] * 150 + [client._store.observations["route_low"].__dict__]
+
+    def get_many(*, page=None, limit=None, **kwargs):
+        assert limit <= 100, "the v1 API rejects limit > 100"
+        start = (page - 1) * limit
+        return FakePaginatedResponse(data=rows[start : start + limit], meta={"page": page, "total_pages": -(-len(rows) // limit)})
+
+    client.api.observations.get_many = get_many
+
+    result = asyncio.run(get_route_decision(FakeContext(state), decision_id="dec_low", age=10))
+
+    assert result["metadata"]["found"] is True
 
 
 def test_get_route_decision_returns_metadata_decision(observation_state):

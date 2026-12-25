@@ -1108,6 +1108,15 @@ def _v2_condition_matches(row: dict[str, Any], condition: dict[str, Any]) -> boo
         return actual is None if operator == "is null" else actual is not None
     if kind in ("string", "boolean") and operator in ("=", "<>"):
         return (actual == value) if operator == "=" else (actual != value)
+    if kind == "stringObject" and operator == "=":
+        # Metadata values are stored as strings: booleans and numbers compare by their JSON text.
+        stored = (actual or {}).get(condition["key"])
+        return (stored if isinstance(stored, str) else json.dumps(stored)) == value
+    if kind == "numberObject" and operator == "=":
+        try:
+            return float((actual or {}).get(condition["key"])) == value
+        except (TypeError, ValueError):
+            return False
     if kind == "arrayOptions":
         present = set(actual or [])
         wanted = set(value or [])

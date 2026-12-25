@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -311,6 +312,35 @@ def test_fetch_traces_include_observations_hydrates_from_v2(v4_state):
     assert client.api.legacy.observations_v1.last_get_kwargs is None
 
 
+def test_fetch_traces_metadata_filter_reaches_the_server(v4_state):
+    """A matching trace is found although newer traces without the metadata fill the requested page."""
+    client = v4_state.langfuse_client
+    for minutes in (1, 2, 3):
+        _add_trace(client, f"t_{minutes}", minutes=minutes)
+    client._store.observations["t_1_root"].metadata = {"route": "billing", "attempt": 3, "retry": True}
+
+    result = _fetch_traces(v4_state, metadata={"route": "billing", "attempt": 3, "retry": True}, limit=1)
+
+    assert [trace["id"] for trace in result["data"]] == ["t_1"]
+
+
+def test_compact_output_says_what_it_dropped(v4_state):
+    """Compact mode drops observations from a long list; the result says so and names the way to get them."""
+    client = v4_state.langfuse_client
+    for minutes in range(5):
+        _add_trace(client, f"t_{minutes}", minutes=minutes)
+        client._store.observations[f"t_{minutes}_root"].input = "x" * 3000
+        client._store.observations[f"t_{minutes}_root"].output = "y" * 3000
+        for number in range(8):
+            child = replace(client._store.observations[f"t_{minutes}_gen"], id=f"t_{minutes}_gen_{number}", input="z" * 3000)
+            client._store.observations[child.id] = child
+
+    result = _fetch_traces(v4_state, include_observations=True)
+
+    assert "full_json_string" in result["metadata"].get("truncated", "")
+    assert all("10 observations" in trace["_note"] for trace in result["data"])
+
+
 def test_fetch_traces_page_two_walks_the_cursor(v4_state):
     """``page`` survives on the cursor-only endpoint: skipped pages are requested with ``core`` only."""
     client = v4_state.langfuse_client
@@ -479,6 +509,135 @@ def test_get_session_details_filters_by_session_without_a_time_bound(v4_state):
     assert result["data"]["trace_count"] == 1
     columns = {f["column"] for f in _filters(client.api.observations.calls[-1])}
     assert "sessionId" in columns and "startTime" not in columns
+
+
+def test_get_session_details_covers_the_whole_session(v4_state, monkeypatch):
+    """The tool walks every page, so a long session is not cut."""
+    from langfuse_mcp import __main__ as server
+
+    monkeypatch.setattr(server, "V2_MAX_LIMIT", 50)
+    client = v4_state.langfuse_client
+    for number in range(120):
+        _add_trace(client, f"t_{number}", minutes=-number, session_id="s_long")
+
+    session = asyncio.run(server.get_session_details(FakeContext(v4_state), session_id="s_long"))["data"]
+
+    assert session["trace_count"] == 120
+
+
+def test_get_session_details_orders_first_and_last_timestamp(v4_state):
+    """Rows arrive newest first; the session's first timestamp is still the oldest one."""
+    from langfuse_mcp.__main__ import get_session_details
+
+    client = v4_state.langfuse_client
+    for minutes in (1, 2):
+        _add_trace(client, f"t_{minutes}", minutes=minutes, session_id="s_x")
+
+    session = asyncio.run(get_session_details(FakeContext(v4_state), session_id="s_x"))["data"]
+
+    assert session["first_timestamp"] == (T0 + timedelta(minutes=1)).isoformat()
+    assert session["last_timestamp"] == (T0 + timedelta(minutes=2)).isoformat()
+
+
+def test_get_session_details_covers_the_whole_session_on_the_legacy_route(tmp_path):
+    """The legacy route serves at most 100 traces per page, so the tool walks its pages."""
+    from langfuse_mcp.__main__ import MCPState, get_session_details
+
+    client = FakeLangfuse()
+    rows = [
+        {"id": f"t_{number}", "session_id": "s_long", "timestamp": (T0 - timedelta(minutes=number)).isoformat()} for number in range(120)
+    ]
+
+    def list_traces(*, page=None, limit=None, **kwargs):
+        assert limit <= 100, "the v1 API rejects limit > 100"
+        start = (page - 1) * limit
+        return {"data": rows[start : start + limit], "meta": {"page": page, "total_pages": -(-len(rows) // limit)}}
+
+    client.api.trace.list = list_traces
+    state = MCPState(langfuse_client=client, dump_dir=str(tmp_path))
+
+    session = asyncio.run(get_session_details(FakeContext(state), session_id="s_long"))["data"]
+
+    assert session["trace_count"] == 120
+    assert (session["first_timestamp"], session["last_timestamp"]) == (rows[-1]["timestamp"], rows[0]["timestamp"])
+
+
+def test_get_session_details_counts_a_trace_once_when_legacy_pages_shift(tmp_path):
+    """A trace that arrives between two page requests moves the last row of page 1 to page 2."""
+    from langfuse_mcp.__main__ import MCPState, get_session_details
+
+    client = FakeLangfuse()
+    rows = [
+        {"id": f"t_{number}", "session_id": "s_long", "timestamp": (T0 - timedelta(minutes=number)).isoformat()} for number in range(120)
+    ]
+
+    def list_traces(*, page=None, limit=None, **kwargs):
+        start = (page - 1) * limit
+        response = {"data": rows[start : start + limit], "meta": {"page": page, "total_pages": 2}}
+        rows.insert(0, {**rows[0], "id": f"t_new_{page}"})
+        return response
+
+    client.api.trace.list = list_traces
+    state = MCPState(langfuse_client=client, dump_dir=str(tmp_path))
+
+    session = asyncio.run(get_session_details(FakeContext(state), session_id="s_long"))["data"]
+
+    assert session["trace_count"] == 120
+
+
+def test_get_user_sessions_covers_every_trace_in_the_window(v4_state):
+    """Sessions behind the user's newest 100 traces appear, and compact rows keep their count and time range."""
+    from langfuse_mcp.__main__ import get_user_sessions
+
+    client = v4_state.langfuse_client
+    for number in range(150):
+        _add_trace(client, f"t_{number}", minutes=-number, session_id=f"s_{number // 50}")
+
+    sessions = asyncio.run(get_user_sessions(FakeContext(v4_state), user_id="user_a", age=1440))["data"]
+
+    assert [(session["id"], session.get("trace_count")) for session in sessions] == [("s_0", 50), ("s_1", 50), ("s_2", 50)]
+    assert sessions[1]["first_timestamp"] == (T0 - timedelta(minutes=99)).isoformat()
+    assert sessions[1]["last_timestamp"] == (T0 - timedelta(minutes=50)).isoformat()
+
+
+def test_session_traces_past_the_observation_limit_say_how_to_read_them(v4_state, monkeypatch):
+    """Observations cost one request per trace, so older traces carry a pointer to fetch_trace instead."""
+    from langfuse_mcp import __main__ as server
+
+    monkeypatch.setattr(server, "SESSION_OBSERVATION_TRACES", 2, raising=False)
+    client = v4_state.langfuse_client
+    for number in range(3):
+        _add_trace(client, f"t_{number}", minutes=-number, session_id="s_x")
+
+    result = asyncio.run(
+        server.get_session_details(FakeContext(v4_state), session_id="s_x", include_observations=True, output_mode="full_json_string")
+    )
+
+    newest, middle, oldest = json.loads(result)["traces"]
+    assert len(newest["observations"]) == len(middle["observations"]) == 2
+    assert "observations" not in oldest
+    assert "fetch_trace" in oldest["observations_omitted"]
+
+
+@pytest.mark.parametrize("output_mode", ["compact", "full_json_file"])
+def test_session_metadata_counts_the_traces_without_observations(v4_state, monkeypatch, output_mode):
+    """Compaction drops the per-trace markers and no output mode holds the unread observations, so metadata says it."""
+    from langfuse_mcp import __main__ as server
+
+    monkeypatch.setattr(server, "SESSION_OBSERVATION_TRACES", 2, raising=False)
+    client = v4_state.langfuse_client
+    for number in range(3):
+        _add_trace(client, f"t_{number}", minutes=-number, session_id="s_x")
+    _add_trace(client, "t_no_session", minutes=-3, session_id=None)
+
+    options = {"include_observations": True, "output_mode": output_mode}
+    details = asyncio.run(server.get_session_details(FakeContext(v4_state), session_id="s_x", **options))
+    sessions = asyncio.run(server.get_user_sessions(FakeContext(v4_state), user_id="user_a", age=1440, **options))
+
+    for result in (details, sessions):
+        note = result["metadata"].get("observations_omitted", "")
+        assert "1 of 3 traces" in note
+        assert "fetch_trace" in note
 
 
 @pytest.mark.parametrize("status_code", [404, 405])
