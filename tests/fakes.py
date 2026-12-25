@@ -1,4 +1,4 @@
-"""Fake classes for testing langfuse-mcp against the Langfuse v3 API surface."""
+"""Fake classes for testing langfuse-mcp against the Langfuse SDK 4 and 5 API surfaces."""
 
 from __future__ import annotations
 
@@ -197,7 +197,7 @@ class FakePaginatedResponse:
 
 
 class _TraceAPI:
-    """Fake implementation of the v3 trace resource client."""
+    """Fake implementation of the SDK 4 trace resource client."""
 
     def __init__(self, store: FakeDataStore) -> None:
         self._store = store
@@ -249,52 +249,6 @@ class _TraceAPI:
             obs = [self._store.observations[o_id] for o_id in trace.observations]
             return {**trace.__dict__, "observations": [ob.__dict__ for ob in obs]}
         return trace.__dict__
-
-
-class _ObservationsAPI:
-    """Fake implementation of the v3 observations resource client (page-based ``get_many``)."""
-
-    def __init__(self, store: FakeDataStore) -> None:
-        self._store = store
-        self.last_get_many_kwargs: dict[str, Any] | None = None
-        self.last_get_kwargs: dict[str, Any] | None = None
-
-    def get_many(
-        self,
-        *,
-        page: int | None = None,
-        limit: int | None = None,
-        level: str | None = None,
-        from_start_time: Any = None,
-        to_start_time: Any = None,
-        trace_id: str | None = None,
-        name: str | None = None,
-        user_id: str | None = None,
-        type: str | None = None,
-        parent_observation_id: str | None = None,
-        metadata: dict[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> FakePaginatedResponse:
-        """Return observations using v3 page-based pagination."""
-        self.last_get_many_kwargs = {
-            "page": page,
-            "limit": limit,
-            **{k: v for k, v in (("level", level), ("trace_id", trace_id), ("type", type)) if v is not None},
-            **kwargs,
-        }
-        observations = list(self._store.observations.values())
-        if level is not None:
-            observations = [obs for obs in observations if obs.level == level]
-        if trace_id is not None:
-            observations = [obs for obs in observations if obs.trace_id == trace_id]
-        data = [obs.__dict__ for obs in observations]
-        return FakePaginatedResponse(data=data, meta={"next_page": None, "total": len(data)})
-
-    def get(self, observation_id: str, **kwargs: Any) -> dict[str, Any]:
-        """Return a single observation by id (v3 positional-or-keyword signature)."""
-        self.last_get_kwargs = {"observation_id": observation_id, **kwargs}
-        obs = self._store.observations.get(observation_id)
-        return obs.__dict__ if obs else {}
 
 
 class _SessionsAPI:
@@ -359,11 +313,11 @@ class _PromptsAPI:
         paged = items[start:end]
         return FakePaginatedResponse(data=paged, meta={"next_page": None, "total": total})
 
-    def get(self, name: str, **kwargs: Any) -> Any:
-        self.last_get_kwargs = {"name": name, **kwargs}
+    def get(self, prompt_name: str, *, resolve: bool | None = None, **kwargs: Any) -> Any:
+        self.last_get_kwargs = {"prompt_name": prompt_name, "resolve": resolve, **kwargs}
         label = kwargs.get("label")
         version = kwargs.get("version")
-        versions = self._store.prompts.get(name, [])
+        versions = self._store.prompts.get(prompt_name, [])
         if not versions:
             return None
         if version is not None:
@@ -386,7 +340,6 @@ class _DatasetsAPI:
         self._store = store
         self.last_list_kwargs: dict[str, Any] | None = None
         self.last_get_kwargs: dict[str, Any] | None = None
-        self.last_create_kwargs: dict[str, Any] | None = None
         self.last_get_runs_kwargs: dict[str, Any] | None = None
         self.last_get_run_kwargs: dict[str, Any] | None = None
         self.last_delete_run_kwargs: dict[str, Any] | None = None
@@ -407,24 +360,6 @@ class _DatasetsAPI:
         self.last_get_kwargs = {"dataset_name": dataset_name, **kwargs}
         dataset = self._store.datasets.get(dataset_name)
         return dataset if dataset else None
-
-    def create(self, *, request: Any, **kwargs: Any) -> FakeDataset:
-        self.last_create_kwargs = {"request": request, **kwargs}
-        now = datetime.now(timezone.utc)
-        name = request.name if hasattr(request, "name") else request.get("name")
-        description = getattr(request, "description", None) or request.get("description")
-        metadata = getattr(request, "metadata", None) or request.get("metadata", {})
-
-        dataset = FakeDataset(
-            id=f"dataset_{name}",
-            name=name,
-            description=description,
-            metadata=metadata or {},
-            created_at=now,
-            updated_at=now,
-        )
-        self._store.datasets[name] = dataset
-        return dataset
 
     def get_runs(self, dataset_name: str, **kwargs: Any) -> FakePaginatedResponse:
         self.last_get_runs_kwargs = {"dataset_name": dataset_name, **kwargs}
@@ -476,7 +411,6 @@ class _DatasetItemsAPI:
         self._store = store
         self.last_list_kwargs: dict[str, Any] | None = None
         self.last_get_kwargs: dict[str, Any] | None = None
-        self.last_create_kwargs: dict[str, Any] | None = None
         self.last_delete_kwargs: dict[str, Any] | None = None
 
     def list(self, **kwargs: Any) -> FakePaginatedResponse:
@@ -511,45 +445,6 @@ class _DatasetItemsAPI:
         item = self._store.dataset_items.get(id)
         return item if item else None
 
-    def create(self, *, request: Any, **kwargs: Any) -> FakeDatasetItem:
-        self.last_create_kwargs = {"request": request, **kwargs}
-        now = datetime.now(timezone.utc)
-
-        # Extract fields from request object or dict
-        dataset_name = getattr(request, "dataset_name", None) or request.get("dataset_name")
-        item_id = getattr(request, "id", None) or request.get("id")
-        input_data = getattr(request, "input", None) or request.get("input")
-        expected_output = getattr(request, "expected_output", None) or request.get("expected_output")
-        metadata = getattr(request, "metadata", None) or request.get("metadata", {})
-        source_trace_id = getattr(request, "source_trace_id", None) or request.get("source_trace_id")
-        source_observation_id = getattr(request, "source_observation_id", None) or request.get("source_observation_id")
-        status = getattr(request, "status", None) or request.get("status", "ACTIVE")
-        if hasattr(status, "value"):
-            status = status.value
-
-        # Get dataset_id from dataset_name
-        dataset = self._store.datasets.get(dataset_name)
-        dataset_id = dataset.id if dataset else f"dataset_{dataset_name}"
-
-        # Generate ID if not provided
-        if not item_id:
-            item_id = f"item_{len(self._store.dataset_items) + 1}"
-
-        item = FakeDatasetItem(
-            id=item_id,
-            dataset_id=dataset_id,
-            input=input_data,
-            expected_output=expected_output,
-            metadata=metadata or {},
-            source_trace_id=source_trace_id,
-            source_observation_id=source_observation_id,
-            status=status,
-            created_at=now,
-            updated_at=now,
-        )
-        self._store.dataset_items[item_id] = item
-        return item
-
     def delete(self, id: str, **kwargs: Any) -> dict[str, Any]:
         self.last_delete_kwargs = {"id": id, **kwargs}
         if id in self._store.dataset_items:
@@ -581,33 +476,26 @@ class _DatasetRunItemsAPI:
         end = start + limit
         return FakePaginatedResponse(data=items[start:end], meta={"next_page": None, "total": total})
 
-    def create(self, *, request: Any, **kwargs: Any) -> FakeDatasetRunItem:
-        self.last_create_kwargs = {"request": request, **kwargs}
-
-        def request_value(field: str) -> Any:
-            if isinstance(request, dict):
-                return request.get(field)
-            return getattr(request, field, None)
-
-        return self._create_run_item(
-            run_name=request_value("run_name"),
-            dataset_item_id=request_value("dataset_item_id"),
-            run_description=request_value("run_description"),
-            metadata=request_value("metadata"),
-            observation_id=request_value("observation_id"),
-            trace_id=request_value("trace_id"),
-        )
-
-    def _create_run_item(
+    def create(
         self,
         *,
         run_name: str,
         dataset_item_id: str,
-        run_description: str | None,
-        metadata: dict[str, Any] | None,
-        observation_id: str | None,
-        trace_id: str | None,
+        run_description: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        observation_id: str | None = None,
+        trace_id: str | None = None,
+        **kwargs: Any,
     ) -> FakeDatasetRunItem:
+        self.last_create_kwargs = {
+            "run_name": run_name,
+            "dataset_item_id": dataset_item_id,
+            **({"run_description": run_description} if run_description is not None else {}),
+            **({"metadata": metadata} if metadata is not None else {}),
+            **({"observation_id": observation_id} if observation_id is not None else {}),
+            **({"trace_id": trace_id} if trace_id is not None else {}),
+            **kwargs,
+        }
         now = datetime.now(timezone.utc)
         dataset_item = self._store.dataset_items[dataset_item_id]
         metadata = metadata or {}
@@ -643,163 +531,6 @@ class _DatasetRunItemsAPI:
         return item
 
 
-class _DatasetRunItemsV4API(_DatasetRunItemsAPI):
-    """Fake v4 dataset_run_items client where writes take direct kwargs."""
-
-    def create(
-        self,
-        *,
-        run_name: str,
-        dataset_item_id: str,
-        run_description: str | None = None,
-        metadata: dict[str, Any] | None = None,
-        observation_id: str | None = None,
-        trace_id: str | None = None,
-        **kwargs: Any,
-    ) -> FakeDatasetRunItem:
-        self.last_create_kwargs = {
-            "run_name": run_name,
-            "dataset_item_id": dataset_item_id,
-            **({"run_description": run_description} if run_description is not None else {}),
-            **({"metadata": metadata} if metadata is not None else {}),
-            **({"observation_id": observation_id} if observation_id is not None else {}),
-            **({"trace_id": trace_id} if trace_id is not None else {}),
-            **kwargs,
-        }
-        return self._create_run_item(
-            run_name=run_name,
-            dataset_item_id=dataset_item_id,
-            run_description=run_description,
-            metadata=metadata,
-            observation_id=observation_id,
-            trace_id=trace_id,
-        )
-
-
-class _AnnotationQueuesAPI:
-    """Fake implementation of annotation_queues resource client."""
-
-    def __init__(self, store: FakeDataStore) -> None:
-        self._store = store
-        self.last_list_queues_kwargs: dict[str, Any] | None = None
-        self.last_create_queue_kwargs: dict[str, Any] | None = None
-        self.last_get_queue_kwargs: dict[str, Any] | None = None
-        self.last_list_items_kwargs: dict[str, Any] | None = None
-        self.last_get_item_kwargs: dict[str, Any] | None = None
-
-    def list_queues(self, **kwargs: Any) -> FakePaginatedResponse:
-        self.last_list_queues_kwargs = kwargs
-        queues = [q.__dict__ for q in self._store.annotation_queues.values()]
-        return FakePaginatedResponse(data=queues, meta={"next_page": None, "total": len(queues)})
-
-    def create_queue(self, *, request: Any, **kwargs: Any) -> FakeAnnotationQueue:
-        self.last_create_queue_kwargs = {"request": request, **kwargs}
-        now = datetime.now(timezone.utc)
-        name = getattr(request, "name", None) or request.get("name")
-        description = getattr(request, "description", None) or request.get("description")
-        score_config_ids = getattr(request, "score_config_ids", None) or request.get("score_config_ids", []) or []
-        queue = FakeAnnotationQueue(
-            id=f"queue_{len(self._store.annotation_queues) + 1}",
-            name=name,
-            description=description,
-            score_config_ids=list(score_config_ids),
-            created_at=now,
-        )
-        self._store.annotation_queues[queue.id] = queue
-        return queue
-
-    def get_queue(self, queue_id: str, **kwargs: Any) -> Any:
-        self.last_get_queue_kwargs = {"queue_id": queue_id, **kwargs}
-        return self._store.annotation_queues.get(queue_id)
-
-    def list_queue_items(self, queue_id: str, **kwargs: Any) -> FakePaginatedResponse:
-        self.last_list_items_kwargs = {"queue_id": queue_id, **kwargs}
-        items = [item.__dict__ for item in self._store.annotation_queue_items.values() if item.queue_id == queue_id]
-        return FakePaginatedResponse(data=items, meta={"next_page": None, "total": len(items)})
-
-    def get_queue_item(self, queue_id: str, item_id: str, **kwargs: Any) -> Any:
-        self.last_get_item_kwargs = {"queue_id": queue_id, "item_id": item_id, **kwargs}
-        item = self._store.annotation_queue_items.get(item_id)
-        return item if item and item.queue_id == queue_id else None
-
-    def create_queue_item(self, queue_id: str, *, request: Any, **kwargs: Any) -> FakeAnnotationQueueItem:
-        now = datetime.now(timezone.utc)
-        object_id = getattr(request, "object_id", None) or request.get("object_id")
-        object_type = getattr(request, "object_type", None) or request.get("object_type")
-        status = getattr(request, "status", None) or request.get("status") or "PENDING"
-        item = FakeAnnotationQueueItem(
-            id=f"queue_item_{len(self._store.annotation_queue_items) + 1}",
-            queue_id=queue_id,
-            object_id=object_id,
-            object_type=object_type,
-            status=status.value if hasattr(status, "value") else status,
-            created_at=now,
-        )
-        self._store.annotation_queue_items[item.id] = item
-        return item
-
-    def update_queue_item(self, queue_id: str, item_id: str, *, request: Any, **kwargs: Any) -> Any:
-        item = self._store.annotation_queue_items.get(item_id)
-        if item and item.queue_id == queue_id:
-            status = getattr(request, "status", None) or request.get("status")
-            item.status = status.value if hasattr(status, "value") else status
-            return item
-        return None
-
-    def delete_queue_item(self, queue_id: str, item_id: str, **kwargs: Any) -> dict[str, Any]:
-        item = self._store.annotation_queue_items.get(item_id)
-        if item and item.queue_id == queue_id:
-            del self._store.annotation_queue_items[item_id]
-        return {"success": True}
-
-    def create_queue_assignment(self, queue_id: str, *, request: Any, **kwargs: Any) -> dict[str, Any]:
-        user_id = getattr(request, "user_id", None) or request.get("user_id")
-        self._store.queue_assignments.setdefault(queue_id, set()).add(user_id)
-        return {"success": True, "queue_id": queue_id, "user_id": user_id}
-
-    def delete_queue_assignment(self, queue_id: str, *, request: Any, **kwargs: Any) -> dict[str, Any]:
-        user_id = getattr(request, "user_id", None) or request.get("user_id")
-        self._store.queue_assignments.setdefault(queue_id, set()).discard(user_id)
-        return {"success": True, "queue_id": queue_id, "user_id": user_id}
-
-
-class _ScoreV2API:
-    """Fake implementation of score_v_2 resource client."""
-
-    def __init__(self, store: FakeDataStore) -> None:
-        self._store = store
-        self.last_get_kwargs: dict[str, Any] | None = None
-        self.last_get_by_id_kwargs: dict[str, Any] | None = None
-
-    def get(self, **kwargs: Any) -> FakePaginatedResponse:
-        self.last_get_kwargs = kwargs
-        from_timestamp = kwargs.get("from_timestamp")
-        if from_timestamp is not None and not isinstance(from_timestamp, datetime):
-            raise TypeError("from_timestamp must be datetime")
-        to_timestamp = kwargs.get("to_timestamp")
-        if to_timestamp is not None and not isinstance(to_timestamp, datetime):
-            raise TypeError("to_timestamp must be datetime")
-        value = kwargs.get("value")
-        if value is not None and not isinstance(value, float):
-            raise TypeError("value must be float")
-
-        scores = [s.__dict__ for s in self._store.scores.values()]
-        user_id = kwargs.get("user_id")
-        if user_id:
-            scores = [s for s in scores if s.get("user_id") == user_id]
-        queue_id = kwargs.get("queue_id")
-        if queue_id:
-            scores = [s for s in scores if s.get("queue_id") == queue_id]
-        trace_id = kwargs.get("trace_id")
-        if trace_id:
-            scores = [s for s in scores if s.get("trace_id") == trace_id]
-        return FakePaginatedResponse(data=scores, meta={"next_page": None, "total": len(scores)})
-
-    def get_by_id(self, score_id: str, **kwargs: Any) -> Any:
-        self.last_get_by_id_kwargs = {"score_id": score_id, **kwargs}
-        return self._store.scores.get(score_id)
-
-
 class _AnnotationQueuesV4API:
     """Fake v4 annotation_queues namespace: write methods take direct kwargs (no ``request=``)."""
 
@@ -817,7 +548,7 @@ class _AnnotationQueuesV4API:
         self.last_delete_assignment_kwargs: dict[str, Any] | None = None
 
     def list_queues(self, **kwargs: Any) -> FakePaginatedResponse:
-        """List annotation queues (unchanged across v3 and v4)."""
+        """List annotation queues."""
         self.last_list_queues_kwargs = kwargs
         queues = [q.__dict__ for q in self._store.annotation_queues.values()]
         return FakePaginatedResponse(data=queues, meta={"next_page": None, "total": len(queues)})
@@ -832,9 +563,8 @@ class _AnnotationQueuesV4API:
         """Create a queue using v4 direct-kwargs signature (no ``**kwargs`` — strict v4 contract).
 
         Real v4 ``api.annotation_queues.create_queue`` rejects unexpected fields. The
-        fake omits ``**kwargs`` so production code that drifts back to the v3
-        ``request=`` shape (or sneaks in extra fields) raises a TypeError instead
-        of silently passing.
+        fake omits ``**kwargs`` so production code that sneaks in extra fields raises
+        a TypeError instead of silently passing.
         """
         self.last_create_queue_kwargs = {"name": name, "score_config_ids": score_config_ids, "description": description}
         now = datetime.now(timezone.utc)
@@ -934,7 +664,7 @@ class _AnnotationQueuesV4API:
 
 
 class _ScoresV4API:
-    """Fake v4 scores namespace: ``get_many`` replaces v3's ``get``."""
+    """Fake v4 scores namespace: page-based ``get_many`` and ``get_by_id`` over GET /v2/scores."""
 
     def __init__(self, store: FakeDataStore) -> None:
         """Bind the v4 scores namespace to the shared store."""
@@ -945,6 +675,11 @@ class _ScoresV4API:
     def get_many(self, **kwargs: Any) -> FakePaginatedResponse:
         """List scores using v4 ``scores.get_many`` semantics (page-based)."""
         self.last_get_many_kwargs = kwargs
+        for bound in ("from_timestamp", "to_timestamp"):
+            if not isinstance(kwargs.get(bound), datetime | None):
+                raise TypeError(f"{bound} must be datetime")
+        if not isinstance(kwargs.get("value"), float | None):
+            raise TypeError("value must be float")
         scores = [s.__dict__ for s in self._store.scores.values()]
         user_id = kwargs.get("user_id")
         if user_id:
@@ -984,73 +719,6 @@ class _MetricsV2API:
     def metrics(self, *, query: str, **kwargs: Any) -> FakeMetricsResponse:
         self.last_query = query
         return FakeMetricsResponse(data=list(self._store.metrics_rows))
-
-
-class _ObservationsV3CursorAPI:
-    """Fake v3 ``api.observations_v_2`` namespace: cursor-based ``get_many`` (SDK 3.11.2+).
-
-    Mirrors the real v3 signature: no first-class ``expand_metadata`` parameter; the scan
-    must forward it via ``request_options.additional_query_parameters``.
-    """
-
-    def __init__(self, store: FakeDataStore) -> None:
-        self._store = store
-        self.last_get_many_kwargs: dict[str, Any] | None = None
-
-    def get_many(
-        self,
-        *,
-        fields: str | None = None,
-        limit: int | None = None,
-        cursor: str | None = None,
-        level: str | None = None,
-        from_start_time: Any = None,
-        to_start_time: Any = None,
-        trace_id: str | None = None,
-        request_options: dict[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> FakePaginatedResponse:
-        self.last_get_many_kwargs = {
-            "cursor": cursor,
-            "limit": limit,
-            **{
-                k: v
-                for k, v in (
-                    ("level", level),
-                    ("fields", fields),
-                    ("trace_id", trace_id),
-                    ("from_start_time", from_start_time),
-                    ("to_start_time", to_start_time),
-                )
-                if v is not None
-            },
-            **({"request_options": request_options} if request_options is not None else {}),
-        }
-        observations = list(self._store.observations.values())
-        if level is not None:
-            observations = [obs for obs in observations if obs.level == level]
-        if trace_id is not None:
-            observations = [obs for obs in observations if obs.trace_id == trace_id]
-        data = [obs.__dict__ for obs in observations]
-        return FakePaginatedResponse(data=data, meta={"cursor": None})
-
-
-class FakeAPI:
-    """Aggregate object exposed via FakeLangfuse.api."""
-
-    def __init__(self, store: FakeDataStore) -> None:
-        """Wire the fake API resources to the shared backing store."""
-        self.trace = _TraceAPI(store)
-        self.observations = _ObservationsAPI(store)
-        self.observations_v_2 = _ObservationsV3CursorAPI(store)
-        self.sessions = _SessionsAPI(store)
-        self.prompts = _PromptsAPI(store)
-        self.datasets = _DatasetsAPI(store)
-        self.dataset_items = _DatasetItemsAPI(store)
-        self.dataset_run_items = _DatasetRunItemsAPI(store)
-        self.annotation_queues = _AnnotationQueuesAPI(store)
-        self.score_v_2 = _ScoreV2API(store)
-        self.metrics_v_2 = _MetricsV2API(store)
 
 
 _V2_FIELD_GROUPS: dict[str, tuple[str, ...]] = {
@@ -1632,18 +1300,12 @@ class _LegacyAPI:
 class FakeAPIV4:
     """Aggregate object exposed via FakeLangfuseV4.api — v4 surface only.
 
-    Differences vs. v3 (``FakeAPI``):
-    - No ``score_v_2``; scores resource is renamed to ``scores`` with ``get_many``.
     - ``observations.get`` is absent; ``observations.get_many`` is cursor-only.
     - ``api.legacy.observations_v1`` exposes the page-based v1 fallback.
-    - No ``metrics_v_2``: the v2 metrics route is ``api.metrics`` (real SDK 4.15.4 keeps
-      the plain ``metrics`` name for the v2 endpoint); the legacy v1 route moved to
-      ``api.legacy.metrics_v1``. See ``_compat.get_metrics_method``.
-    - Annotation queue write methods take direct kwargs (no ``request=``).
-    - ``api.dataset_run_items.create`` takes direct kwargs (no ``request=``).
-    - ``api.datasets`` / ``api.dataset_items`` are intentionally not wired for
-      creates — production code calls them through the top-level
-      ``Langfuse.create_dataset`` / ``create_dataset_item`` shortcuts.
+    - ``api.metrics`` is the v2 metrics route; the legacy v1 route is ``api.legacy.metrics_v1``.
+      See ``_compat.get_metrics_method``.
+    - ``api.datasets`` / ``api.dataset_items`` have no ``create`` — production code calls the
+      top-level ``Langfuse.create_dataset`` / ``create_dataset_item`` shortcuts.
     """
 
     def __init__(self, store: FakeDataStore) -> None:
@@ -1658,8 +1320,8 @@ class FakeAPIV4:
         self.experiments = _ExperimentsAPI(store)
         self.annotation_queues = _AnnotationQueuesV4API(store)
         self.metrics = _MetricsV2API(store)
-        self.dataset_run_items = _DatasetRunItemsV4API(store)
-        # dataset_items is filled in by S4.
+        self.dataset_items = _DatasetItemsAPI(store)
+        self.dataset_run_items = _DatasetRunItemsAPI(store)
         self.legacy = _LegacyAPI(store)
 
 
@@ -1735,13 +1397,13 @@ class FakeDataStore:
         }
 
 
-class FakeLangfuse:
-    """Langfuse client double exposing the real v3 API surface."""
+class FakeLangfuseV4:
+    """Langfuse client double exposing the SDK 4 API surface."""
 
     def __init__(self) -> None:
         """Initialise the fake client with in-memory storage and API facade."""
         self._store = FakeDataStore()
-        self.api = FakeAPI(self._store)
+        self.api = FakeAPIV4(self._store)
         self.closed = False
         self.flush_count = 0
         self.last_create_kwargs: dict[str, Any] | None = None
@@ -1921,32 +1583,22 @@ class FakeLangfuse:
         self.close()
 
 
-class FakeLangfuseV4:
-    """Langfuse client double exposing the v4 API surface.
-
-    Compared to ``FakeLangfuse`` (v3 shape):
-    - ``api`` is a ``FakeAPIV4`` (no ``score_v_2``, cursor-only observations,
-      legacy fallbacks under ``api.legacy``, kwargs-style annotation queue writes).
-    - The top-level ``fetch_observation`` shim is intentionally absent (v4 removed it).
-    - The top-level ``create_dataset`` / ``create_dataset_item`` shortcuts are also
-      absent here so dataset tests stay scoped to ``FakeLangfuse``; both real v3 and
-      v4 expose them, but exercising the v4 dataset path through this fake would just
-      re-test the unchanged shortcut shim.
-    """
+class FakeSelfHostedLangfuse(FakeLangfuseV4):
+    """SDK 4 client of a self-hosted server that answers 404 on the read routes the legacy ones still back up."""
 
     def __init__(self) -> None:
-        """Initialise the fake v4 client with in-memory storage and v4 API facade."""
-        self._store = FakeDataStore()
-        self.api = FakeAPIV4(self._store)
-        self.closed = False
+        """Make the v2 observation and metrics, v3 score and experiment reads answer 404."""
+        super().__init__()
 
-    def flush(self) -> None:  # pragma: no cover - compatibility shim
-        """Match the v4 ``Langfuse.flush`` no-op contract."""
-        return None
+        # The signature keeps cursor + filter, so the capability check still selects v2.
+        def not_served(*, cursor: str | None = None, filter: str | None = None, **kwargs: Any) -> Any:
+            raise FakeHTTPError(404, "not found")
 
-    def shutdown(self) -> None:  # pragma: no cover - compatibility shim
-        """Match the v4 ``Langfuse.shutdown`` contract by marking the client closed."""
-        self.closed = True
+        self.api.observations.get_many = not_served  # type: ignore[method-assign]
+        self.api.metrics.metrics = not_served  # type: ignore[method-assign]
+        self.api.scores_v3.get_many_v3 = not_served  # type: ignore[method-assign]
+        self.api.experiments.list = not_served  # type: ignore[method-assign]
+        self.api.experiments.list_items = not_served  # type: ignore[method-assign]
 
 
 class FakeContext:
@@ -1961,7 +1613,7 @@ class _TraceV5API:
     """Fake SDK 5 ``api.trace``: only the delete routes remain (``get``/``list`` were removed)."""
 
     def __init__(self, store: FakeDataStore) -> None:
-        """Delegate deletes to the v3/v4 fake so stores stay consistent."""
+        """Delegate deletes to the v4 fake so stores stay consistent."""
         self._inner = _TraceAPI(store)
 
     @property
@@ -1988,7 +1640,6 @@ class _DatasetsV5API:
         self._inner = _DatasetsAPI(store)
         self.list = self._inner.list
         self.get = self._inner.get
-        self.create = self._inner.create
 
 
 class FakeAPIV5:

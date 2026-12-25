@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.fakes import FakeContext, FakeLangfuse
+from tests.fakes import FakeContext, FakeLangfuseV4
 
 
 @pytest.fixture()
@@ -16,7 +16,7 @@ def state(tmp_path):
     """Return an MCPState instance using the fake client."""
     from langfuse_mcp.__main__ import MCPState
 
-    return MCPState(langfuse_client=FakeLangfuse(), dump_dir=str(tmp_path))
+    return MCPState(langfuse_client=FakeLangfuseV4(), dump_dir=str(tmp_path))
 
 
 def test_create_text_prompt(state):

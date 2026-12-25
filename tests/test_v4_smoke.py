@@ -1,6 +1,6 @@
 """Live smoke tests against a real Langfuse deployment.
 
-These tests verify the v3/v4 compatibility shim against a real ``Langfuse``
+These tests verify the SDK compatibility shim against a real ``Langfuse``
 client and the live HTTP API, rather than the in-memory fakes used by the
 rest of the suite.
 
@@ -8,10 +8,8 @@ Skipped unless the standard Langfuse credentials are present in the
 environment (``LANGFUSE_PUBLIC_KEY``, ``LANGFUSE_SECRET_KEY``, optional
 ``LANGFUSE_HOST`` defaulting to ``https://cloud.langfuse.com``).
 
-The smoke also requires ``langfuse>=4.0.0,<6.0.0`` to be installed —
-exercising it against the v3 SDK only re-tests the v3 path the rest of
-the suite already covers. With v3 installed (or v4 missing entirely) the
-``_require_v4_sdk`` skip fires.
+The smoke also requires ``langfuse>=4.0.0,<6.0.0`` to be installed;
+without it the ``_require_v4_sdk`` skip fires.
 
 Run against a v4 venv::
 
@@ -153,7 +151,7 @@ def test_dispatcher_paths_against_live_sdk(tmp_path, capsys):
     else:
         list_repr = "<unsupported>"
 
-    fetcher = _compat.get_observations_single_fetcher(state.langfuse_client)
+    fetcher = _compat.get_sdk_method(state.langfuse_client, "legacy.observations_v1.get")
     fetcher_repr = "<present>" if fetcher is not None else "<unsupported>"
 
     v2_method = _compat.get_observations_v2_method(state.langfuse_client)
@@ -167,7 +165,7 @@ def test_dispatcher_paths_against_live_sdk(tmp_path, capsys):
     print(f"observations-single : {fetcher_repr} (fallback where v2 is not served)")
 
     assert sdk_version
-    assert score_ns is not None, "Both api.scores and api.score_v_2 missing"
+    assert score_ns is not None, "api.scores missing"
     assert v2_method is not None, "No Observations API v2 method with cursor + filter found"
     assert list_method is not None, "No observation list endpoint found"
     if int(sdk_version.split(".", 1)[0]) < 5:
@@ -179,7 +177,7 @@ def test_dispatcher_paths_against_live_sdk(tmp_path, capsys):
 
 
 def test_fetch_traces_live(tmp_path):
-    """``fetch_traces`` should round-trip against the live API on both v3 and v4."""
+    """``fetch_traces`` should round-trip against the live API."""
     from langfuse_mcp.__main__ import fetch_traces
 
     _require_v4_sdk()
@@ -466,11 +464,8 @@ _SMOKE_DATASET = os.environ.get("LANGFUSE_MCP_SMOKE_DATASET")
     reason="LANGFUSE_MCP_SMOKE_DATASET must point to an existing dataset name to exercise dataset-item writes",
 )
 def test_create_then_delete_dataset_item_live(tmp_path):
-    """Round-trip a dataset_item create + delete to verify the v4 direct-kwargs path.
+    """Round-trip a dataset_item create + delete to verify the direct-kwargs path.
 
-    The v4 ``Langfuse.create_dataset_item`` and ``api.dataset_items.delete``
-    surfaces are the most likely place the v3 ``request=<PydanticModel>``
-    style would surface a Pydantic validation error if our coercion is wrong.
     Cleanup deletes the item in a ``finally`` so even an assertion failure
     after a successful create can't leave the dataset polluted.
     """

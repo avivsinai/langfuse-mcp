@@ -15,30 +15,28 @@ from typing import Any
 
 import pytest
 
-from tests.fakes import FakeContext, FakeLangfuse, FakeLangfuseV4, FakeObservation, FakePaginatedResponse
+from tests.fakes import FakeContext, FakeLangfuseV4, FakeObservation, FakePaginatedResponse, FakeSelfHostedLangfuse
 
 
 @pytest.fixture()
 def state(tmp_path):
-    """Return an MCPState instance using the v3-shaped fake client."""
+    """Return an MCPState on a server without Observations API v2, so reads use the legacy routes."""
     from langfuse_mcp.__main__ import MCPState
 
-    return MCPState(langfuse_client=FakeLangfuse(), dump_dir=str(tmp_path))
+    return MCPState(langfuse_client=FakeSelfHostedLangfuse(), dump_dir=str(tmp_path))
 
 
-@pytest.fixture(params=["v3", "v4"], ids=["v3", "v4"])
+@pytest.fixture(params=["legacy", "v2"])
 def observation_state(request, tmp_path):
-    """Return an MCPState parametrized across the v3 and v4 fake client shapes.
+    """Return an MCPState on a server without and with Observations API v2.
 
-    Tests using this fixture run twice — once against ``FakeLangfuse`` (v3 surface
-    with ``api.observations.{get,get_many}``) and once against ``FakeLangfuseV4``
-    (v4 surface with cursor-only ``api.observations.get_many`` and
-    ``api.legacy.observations_v1`` page-based fallbacks).
+    Without it, ``api.observations.get_many`` answers 404 and the reads fall back to the
+    page-based ``api.legacy.observations_v1``.
     """
     from langfuse_mcp.__main__ import MCPState
 
-    client = FakeLangfuse() if request.param == "v3" else FakeLangfuseV4()
-    if request.param == "v4":
+    client = FakeSelfHostedLangfuse() if request.param == "legacy" else FakeLangfuseV4()
+    if request.param == "v2":
         recent = datetime.now(timezone.utc) - timedelta(minutes=1)
         client._store.observations["obs_1"].start_time = recent
         client._store.observations["obs_1"].end_time = recent
@@ -46,11 +44,9 @@ def observation_state(request, tmp_path):
 
 
 def _observation_list_fake(client):
-    """Return whichever fake namespace recorded the last list call (v3 vs v4 legacy)."""
-    legacy = getattr(getattr(client.api, "legacy", None), "observations_v1", None)
-    if legacy is not None and legacy.last_get_many_kwargs is not None:
-        return legacy
-    return client.api.observations
+    """Return whichever fake namespace recorded the last list call (legacy v1 vs v2)."""
+    legacy = client.api.legacy.observations_v1
+    return legacy if legacy.last_get_many_kwargs is not None else client.api.observations
 
 
 def _seed_route_decision_observations(client):
@@ -151,7 +147,7 @@ def _seed_emitted_failed_route_decision(client):
 
 
 def test_fetch_traces_with_observations(state):
-    """fetch_traces should use the v3 traces resource and embed observations."""
+    """fetch_traces should use the legacy traces resource and embed observations."""
     from langfuse_mcp.__main__ import fetch_traces
 
     ctx = FakeContext(state)
@@ -181,7 +177,7 @@ def test_fetch_traces_with_observations(state):
 
 
 def test_fetch_trace(state):
-    """fetch_trace should pull from the v3 traces resource."""
+    """fetch_trace should pull from the legacy traces resource."""
     from langfuse_mcp.__main__ import fetch_trace
 
     ctx = FakeContext(state)
@@ -250,7 +246,7 @@ def test_fetch_trace_falls_back_for_clients_without_request_options(tmp_path):
 
 
 def test_fetch_observations(observation_state):
-    """fetch_observations should drive the active page-based observations endpoint."""
+    """fetch_observations should drive the active observations endpoint."""
     from langfuse_mcp.__main__ import fetch_observations
 
     ctx = FakeContext(observation_state)
@@ -280,16 +276,17 @@ def test_fetch_observations_type_filter_covers_every_langfuse_observation_type()
     """The Literal on the ``type`` filter must list exactly what the Langfuse SDK's enum lists."""
     import typing
 
-    from langfuse_mcp import _compat
     from langfuse_mcp.__main__ import OBSERVATION_TYPE_LITERAL
 
     # langfuse.api ObservationType, as of langfuse 4.15
     expected = {"SPAN", "GENERATION", "EVENT", "AGENT", "TOOL", "CHAIN", "RETRIEVER", "EVALUATOR", "EMBEDDING", "GUARDRAIL"}
     assert set(typing.get_args(OBSERVATION_TYPE_LITERAL)) == expected
 
-    observation_type = _compat.resolve_request_model("ingestion", "observation_type", "ObservationType")
-    if observation_type is not dict:  # the suite stubs langfuse; the real SDK is only present locally
-        assert {member.value for member in observation_type} == expected
+    try:
+        from langfuse.api.ingestion.types.observation_type import ObservationType
+    except ModuleNotFoundError:  # the suite stubs langfuse, and SDK 5 has no such type
+        return
+    assert {member.value for member in ObservationType} == expected
 
 
 def test_fetch_observations_passes_a_tool_type_filter_through(observation_state):
@@ -331,7 +328,7 @@ def test_fetch_observations_type_literal_accepts_non_span_types(observation_type
 
 
 def test_fetch_observation(observation_state):
-    """fetch_observation resolves via the v3 getter, or on v4 via an ``id`` filter on Observations API v2."""
+    """fetch_observation resolves via an ``id`` filter on Observations API v2, or via the legacy getter without v2."""
     from langfuse_mcp.__main__ import fetch_observation
 
     ctx = FakeContext(observation_state)
@@ -339,9 +336,9 @@ def test_fetch_observation(observation_state):
     assert result["data"]["id"] == "obs_1"
 
     client = observation_state.langfuse_client
-    legacy = getattr(getattr(client.api, "legacy", None), "observations_v1", None)
-    if legacy is None:
-        assert client.api.observations.last_get_kwargs["observation_id"] == "obs_1"
+    legacy = client.api.legacy.observations_v1
+    if isinstance(client, FakeSelfHostedLangfuse):
+        assert legacy.last_get_kwargs["observation_id"] == "obs_1"
     else:
         assert legacy.last_get_kwargs is None
         assert json.loads(client.api.observations.last_get_many_kwargs["filter"]) == [
@@ -748,7 +745,7 @@ def test_list_observations_cursor_only_rejects_page_gt_one(tmp_path):
 
 
 def test_fetch_sessions(state):
-    """fetch_sessions should rely on the v3 sessions resource."""
+    """fetch_sessions should rely on the legacy sessions resource."""
     from langfuse_mcp.__main__ import fetch_sessions
 
     ctx = FakeContext(state)
@@ -761,7 +758,7 @@ def test_fetch_sessions(state):
 
 
 def test_get_session_details(state):
-    """get_session_details should reuse the v3 traces resource."""
+    """get_session_details should reuse the legacy traces resource."""
     from langfuse_mcp.__main__ import get_session_details
 
     ctx = FakeContext(state)
@@ -775,7 +772,7 @@ def test_get_session_details(state):
     assert "from_timestamp" not in trace_kwargs
 
 
-@pytest.mark.parametrize("observation_state", ["v4"], indirect=True)
+@pytest.mark.parametrize("observation_state", ["v2"], indirect=True)
 def test_get_exception_details_works_when_legacy_trace_read_404s(observation_state):
     """B3: self-hosted server v4 removes legacy trace reads; the scan must run on observations alone."""
     from langfuse_mcp.__main__ import get_exception_details
@@ -790,8 +787,6 @@ def test_get_exception_details_works_when_legacy_trace_read_404s(observation_sta
         raise ServerV4Trace404("legacy trace endpoint unavailable on server v4")
 
     client.api.trace.get = trace_gone
-    if hasattr(client.api, "legacy") and hasattr(client.api.legacy, "traces"):
-        client.api.legacy.traces.get = trace_gone
 
     ctx = FakeContext(observation_state)
     result = asyncio.run(get_exception_details(ctx, trace_id="trace_1", span_id=None, output_mode="compact"))
@@ -799,18 +794,17 @@ def test_get_exception_details_works_when_legacy_trace_read_404s(observation_sta
     assert result["data"][0]["observation_id"] == "obs_trace404"
 
 
-def test_get_exception_details_freezes_upper_time_bound(state):
+@pytest.mark.parametrize("observation_state", ["v2"], indirect=True)
+def test_get_exception_details_freezes_upper_time_bound(observation_state):
     """get_exception_details scans by trace_id with one frozen to_start_time upper bound and no lower bound."""
     from langfuse_mcp.__main__ import get_exception_details
 
-    ctx = FakeContext(state)
+    ctx = FakeContext(observation_state)
     result = asyncio.run(get_exception_details(ctx, trace_id="trace_1", span_id=None, output_mode="compact"))
     assert isinstance(result["data"], list)
     assert result["metadata"]["item_count"] == len(result["data"])
 
-    obs_kwargs = state.langfuse_client.api.observations.last_get_many_kwargs
-    if obs_kwargs is None:
-        obs_kwargs = state.langfuse_client.api.observations_v_2.last_get_many_kwargs
+    obs_kwargs = observation_state.langfuse_client.api.observations.last_get_many_kwargs
     assert obs_kwargs is not None
     assert obs_kwargs["trace_id"] == "trace_1"
     assert "from_start_time" not in obs_kwargs
@@ -873,7 +867,6 @@ def _seed_error_observation(
     )
 
 
-@pytest.mark.parametrize("observation_state", ["v3", "v4"], indirect=True)
 def test_error_scan_finds_non_span_error_observation(observation_state):
     """All four tools reach an ERROR observation recorded on a TOOL-type observation."""
     from langfuse_mcp.__main__ import find_exceptions, find_exceptions_in_file, get_error_count
@@ -962,6 +955,7 @@ def test_metadata_attributes_fallback_and_top_level_precedence(observation_state
     assert _metadata_value({}, "exception.type") is None
 
 
+@pytest.mark.parametrize("observation_state", ["v2"], indirect=True)
 def test_error_scan_cap_raises_no_partial_data(observation_state, monkeypatch):
     """Hitting the request cap raises the scan-limit error instead of returning partial counts."""
     from langfuse_mcp import __main__ as m
@@ -976,12 +970,7 @@ def test_error_scan_cap_raises_no_partial_data(observation_state, monkeypatch):
         calls["n"] += 1
         return FakePaginatedResponse(data=[], meta={"cursor": f"cursor-{calls['n']}"})
 
-    # Both cursor surfaces get the endless stub; v3 also has observations_v_2, which is preferred.
     client.api.observations.get_many = endless_cursor
-    if hasattr(client.api, "observations_v_2"):
-        client.api.observations_v_2.get_many = endless_cursor
-    if hasattr(client.api, "legacy") and hasattr(client.api.legacy, "observations_v1"):
-        client.api.legacy.observations_v1.get_many = endless_cursor
 
     with pytest.raises(m.ErrorScanLimitError) as exc_info:
         asyncio.run(
@@ -993,13 +982,12 @@ def test_error_scan_cap_raises_no_partial_data(observation_state, monkeypatch):
     assert calls["n"] == 2
 
 
-@pytest.mark.parametrize("observation_state", ["v4"], indirect=True)
-def test_error_scan_normalizes_v3_alias_serialized_rows(observation_state):
-    """SDK v3 serializes observations by_alias=True (camelCase; V2 rows are raw dicts); the scan dedupes and builds details."""
+@pytest.mark.parametrize("observation_state", ["v2"], indirect=True)
+def test_error_scan_normalizes_camel_case_rows(observation_state):
+    """V2 rows are raw camelCase dicts; the scan dedupes and builds details."""
     from langfuse_mcp import __main__ as m
 
     client = observation_state.langfuse_client
-    # v3.11.2 Observation.dict() returns by_alias=True keys; V2 data rows are raw dicts.
     alias_row = {
         "id": "obs_alias_1",
         "traceId": "trace_alias_1",
@@ -1049,73 +1037,12 @@ def test_error_scan_normalizes_v3_alias_serialized_rows(observation_state):
     assert record["status_message"] == "boom"
 
 
-@pytest.mark.parametrize("observation_state", ["v3"], indirect=True)
-def test_error_scan_prefers_v3_cursor_route_and_forwards_expand_metadata(observation_state):
-    """On v3 the scan prefers observations_v_2 (cursor) and forwards expandMetadata via request_options (3.11.2 lacks the param)."""
-    from langfuse_mcp import __main__ as m
-
-    client = observation_state.langfuse_client
-    _seed_error_observation(client._store, obs_id="obs_v3_cursor", metadata={"code.filepath": "v3.py"})
-
-    observations = m._scan_error_observations(
-        client,
-        from_start_time=datetime(2023, 1, 1, tzinfo=timezone.utc),
-        to_start_time=datetime(2023, 1, 2, tzinfo=timezone.utc),
-    )
-    assert [obs["id"] for obs in observations] == ["obs_v3_cursor"]
-
-    cursor_kwargs = client.api.observations_v_2.last_get_many_kwargs
-    assert cursor_kwargs is not None, "cursor route must be preferred over v3 page route"
-    assert client.api.observations.last_get_many_kwargs is None, "page route must not be called when cursor works"
-    assert cursor_kwargs["fields"] == "core,basic,metadata"
-    assert cursor_kwargs["request_options"]["additional_query_parameters"]["expandMetadata"] == (
-        "attributes,code.filepath,code.function,code.lineno,exception.type,exception.message,exception.stacktrace"
-    )
-
-
-@pytest.mark.parametrize("observation_state", ["v3"], indirect=True)
-def test_error_scan_v3_cursor_404_falls_back_to_v3_page_route(observation_state):
-    """v3: cursor route 404s -> scan falls back to v3's OWN page route (api.observations.get_many), not just v4 legacy."""
-    from langfuse_mcp import __main__ as m
-
-    client = observation_state.langfuse_client
-    _seed_error_observation(client._store, obs_id="obs_v3_page", metadata={"code.filepath": "page.py"})
-
-    class EndpointNotFound(Exception):
-        status_code = 404
-
-    calls = {"cursor": 0, "page": 0}
-
-    def cursor_404(*, cursor=None, limit=None, level=None, **kwargs):
-        calls["cursor"] += 1
-        raise EndpointNotFound("not found")
-
-    real_page_get_many = client.api.observations.get_many
-
-    def page_spy(*, page=None, limit=None, level=None, **kwargs):
-        calls["page"] += 1
-        return real_page_get_many(page=page, limit=limit, level=level, **kwargs)
-
-    client.api.observations_v_2.get_many = cursor_404
-    client.api.observations.get_many = page_spy
-
-    observations = m._scan_error_observations(
-        client,
-        from_start_time=datetime(2023, 1, 1, tzinfo=timezone.utc),
-        to_start_time=datetime(2023, 1, 2, tzinfo=timezone.utc),
-    )
-    assert [obs["id"] for obs in observations] == ["obs_v3_page"]
-    assert calls["cursor"] == 1 and calls["page"] == 1
-
-
+@pytest.mark.parametrize("observation_state", ["v2"], indirect=True)
 def test_error_scan_two_page_cursor_happy_path(observation_state):
     """V2 cursor scan: later-page ERROR found; same (trace_id, observation_id) on page 1 AND page 2 dedupes."""
     from langfuse_mcp import __main__ as m
 
     client = observation_state.langfuse_client
-    # Exercise the v4 cursor route directly; v3's preferred observations_v_2 would win otherwise.
-    if hasattr(client.api, "observations_v_2"):
-        del client.api.observations_v_2
     _seed_error_observation(client._store, obs_id="obs_page1_dupe", metadata={"code.filepath": "early.py"})
     _seed_error_observation(client._store, obs_id="obs_page2", metadata={"code.filepath": "late.py"})
     dupe_dict = client._store.observations["obs_page1_dupe"].__dict__
@@ -1148,15 +1075,10 @@ def test_error_scan_two_page_cursor_happy_path(observation_state):
     )
 
 
+@pytest.mark.parametrize("observation_state", ["v2"], indirect=True)
 def test_error_scan_404_falls_back_to_page_route_then_propagates_without_one(observation_state):
-    """v4 cursor surface: 404 switches once to a confirmed page route; without one the original 404 propagates."""
+    """A 404 on the cursor route switches once to a confirmed page route; without one the original 404 propagates."""
     from langfuse_mcp import __main__ as m
-
-    if not (
-        hasattr(observation_state.langfuse_client.api, "legacy")
-        and hasattr(observation_state.langfuse_client.api.legacy, "observations_v1")
-    ):
-        pytest.skip("v3 surface has no cursor-capable primary route; 404-fallback logic is cursor-only")
 
     client = observation_state.langfuse_client
 
@@ -1199,14 +1121,12 @@ def test_error_scan_404_falls_back_to_page_route_then_propagates_without_one(obs
     assert calls["cursor"] == 1
 
 
+@pytest.mark.parametrize("observation_state", ["legacy"], indirect=True)
 def test_error_scan_page_mode_uses_total_pages_and_level_filter(observation_state):
     """V1 page scan: real total_pages shape drives continuation, level filter is sent and applied."""
     from langfuse_mcp import __main__ as m
 
     client = observation_state.langfuse_client
-    # Exercise the page route directly: remove the preferred cursor surface on v3.
-    if hasattr(client.api, "observations_v_2"):
-        del client.api.observations_v_2
     _seed_error_observation(client._store, obs_id="obs_v1_p2")
     obs_dict = client._store.observations["obs_v1_p2"].__dict__
 
@@ -1220,9 +1140,7 @@ def test_error_scan_page_mode_uses_total_pages_and_level_filter(observation_stat
             return FakePaginatedResponse(data=[], meta={"total_pages": 2, "total": 1})
         return FakePaginatedResponse(data=[obs_dict], meta={"total_pages": 2, "total": 1})
 
-    client.api.observations.get_many = two_page_v1  # v3 surface: page-mode primary
-    if hasattr(client.api, "legacy") and hasattr(client.api.legacy, "observations_v1"):
-        client.api.legacy.observations_v1.get_many = two_page_v1
+    client.api.legacy.observations_v1.get_many = two_page_v1
 
     result = m._scan_error_observations(
         client,

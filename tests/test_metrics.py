@@ -9,14 +9,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.fakes import FakeContext, FakeLangfuse, FakeLangfuseV4
+from tests.fakes import FakeContext, FakeLangfuseV4
 
 
 def _state(tmp_path, client=None):
     """Create MCP state backed by a fake Langfuse client."""
     from langfuse_mcp.__main__ import MCPState
 
-    return MCPState(langfuse_client=client or FakeLangfuse(), dump_dir=str(tmp_path))
+    return MCPState(langfuse_client=client or FakeLangfuseV4(), dump_dir=str(tmp_path))
 
 
 def test_metrics_tools_registered_and_read_only():
@@ -28,12 +28,11 @@ def test_metrics_tools_registered_and_read_only():
     assert "get_metrics_schema" not in WRITE_TOOLS
 
 
-@pytest.mark.parametrize("client_factory", [FakeLangfuse, FakeLangfuseV4], ids=["v3", "v4"])
-def test_query_metrics_builds_v2_query(tmp_path, client_factory):
+def test_query_metrics_builds_v2_query(tmp_path):
     """query_metrics should build a faithful v2 query object and return the response rows."""
     from langfuse_mcp.__main__ import query_metrics
 
-    client = client_factory()
+    client = FakeLangfuseV4()
     state = _state(tmp_path, client)
     ctx = FakeContext(state)
 
@@ -54,10 +53,8 @@ def test_query_metrics_builds_v2_query(tmp_path, client_factory):
     assert result["metadata"]["metrics_endpoint"] == "v2"
     assert result["metadata"]["item_count"] == 2
 
-    # The query string sent to the SDK is a faithful v2 query object. On the v3 fake the v2
-    # route is api.metrics_v_2; on the v4 fake it is the plain api.metrics (see _compat).
-    v2_namespace = getattr(client.api, "metrics_v_2", None) or client.api.metrics
-    sent = json.loads(v2_namespace.last_query)
+    # The query string sent to the SDK is a faithful v2 query object.
+    sent = json.loads(client.api.metrics.last_query)
     assert sent["view"] == "observations"
     assert sent["metrics"] == [
         {"measure": "totalCost", "aggregation": "sum"},
@@ -76,7 +73,7 @@ def test_query_metrics_explicit_timerange_overrides_age(tmp_path):
     """Explicit from/to timestamps should be used verbatim and override age."""
     from langfuse_mcp.__main__ import query_metrics
 
-    client = FakeLangfuse()
+    client = FakeLangfuseV4()
     ctx = FakeContext(_state(tmp_path, client))
 
     asyncio.run(
@@ -91,7 +88,7 @@ def test_query_metrics_explicit_timerange_overrides_age(tmp_path):
         )
     )
 
-    sent = json.loads(client.api.metrics_v_2.last_query)
+    sent = json.loads(client.api.metrics.last_query)
     assert sent["fromTimestamp"].startswith("2026-01-01T00:00:00")
     assert sent["toTimestamp"].startswith("2026-01-02T00:00:00")
     assert sent["timeDimension"] == {"granularity": "day"}
@@ -166,7 +163,7 @@ def test_query_metrics_404_surfaces_cloud_only(tmp_path):
 
     class _Client:
         def __init__(self):
-            self.api = SimpleNamespace(metrics_v_2=_Boom())
+            self.api = SimpleNamespace(metrics=_Boom())
 
         def flush(self):  # pragma: no cover - cleanup shim
             pass
@@ -208,7 +205,7 @@ def test_get_metrics_method_prefers_v2_then_legacy_then_none():
         def metrics(self, *, query):  # pragma: no cover - not invoked
             return None
 
-    both = SimpleNamespace(api=SimpleNamespace(metrics_v_2=_Ns(), metrics=_Ns()))
+    both = SimpleNamespace(api=SimpleNamespace(metrics=_Ns(), legacy=SimpleNamespace(metrics_v1=_Ns())))
     method, mode = _compat.get_metrics_method(both)
     assert mode == "v2"
 
@@ -225,9 +222,7 @@ def test_get_metrics_method_routes_sdk4_layout_correctly():
 
     Verified against real langfuse 4.15.4: ``api.metrics.metrics`` calls
     ``GET /api/public/v2/metrics`` and ``api.legacy.metrics_v1.metrics`` calls
-    ``GET /api/public/metrics`` -- there is no ``api.metrics_v_2`` namespace at all. A client
-    shaped this way must not be mistaken for the SDK 3 layout, where the plain ``metrics``
-    namespace *is* the legacy route.
+    ``GET /api/public/metrics``.
     """
     from langfuse_mcp import _compat
 
@@ -253,49 +248,6 @@ def test_get_metrics_method_routes_sdk4_layout_correctly():
     # exact bug this fix closes -- the old code labeled SDK 4's api.metrics as "legacy" and
     # its fallback resolved to that same v2-serving callable).
     assert legacy_method is not method
-
-
-def test_query_metrics_falls_back_to_legacy_on_v2_404(tmp_path):
-    """A v2 404 (Cloud-only) should retry the legacy endpoint when it is available.
-
-    On SDK 3.11.2 the metrics_v_2 namespace is always present, so a self-hosted 404 must
-    not fail closed while the legacy /api/public/metrics endpoint exists and accepts the
-    same views.
-    """
-    from langfuse_mcp.__main__ import query_metrics
-
-    class _ApiError(Exception):
-        status_code = 404
-
-    class _V2:
-        def metrics(self, *, query):
-            raise _ApiError()
-
-    class _Legacy:
-        def __init__(self):
-            self.last_query = None
-
-        def metrics(self, *, query):
-            self.last_query = query
-            return {"data": [{"providedModelName": "claude-opus-4-8", "count_count": 3}]}
-
-    legacy = _Legacy()
-
-    class _Client:
-        def __init__(self):
-            self.api = SimpleNamespace(metrics_v_2=_V2(), metrics=legacy)
-
-        def flush(self):  # pragma: no cover - cleanup shim
-            pass
-
-        def shutdown(self):  # pragma: no cover - cleanup shim
-            pass
-
-    ctx = FakeContext(_state(tmp_path, _Client()))
-    result = asyncio.run(query_metrics(ctx, view="observations", metrics=[{"measure": "count", "aggregation": "count"}]))
-    assert legacy.last_query is not None, "legacy endpoint should have been invoked after the v2 404"
-    assert result["metadata"]["metrics_endpoint"] == "legacy"
-    assert result["data"][0]["count_count"] == 3
 
 
 def test_query_metrics_falls_back_to_legacy_v1_on_sdk4_v2_404(tmp_path, monkeypatch):

@@ -358,11 +358,11 @@ get_prompt(name="chat-system", label="production")
 
 Fetch a prompt WITHOUT resolving dependencies.
 
-Returns raw prompt content with dependency tags intact (e.g., `@@@langfusePrompt:name=xxx@@@`) when the SDK supports `resolve=false`. If the SDK doesn't support this parameter, returns the resolved prompt and sets `metadata.resolved=true` to indicate fallback behavior.
+Returns raw prompt content with dependency tags intact (e.g., `@@@langfusePrompt:name=xxx@@@`).
 
 **Parameters:** Same as `get_prompt`.
 
-**Returns:** Same structure but with dependency tags preserved in prompt content. Check `metadata.resolved` to verify if unresolved content was returned.
+**Returns:** Same structure but with dependency tags preserved in prompt content. `metadata.resolved` is always `false`.
 
 ---
 

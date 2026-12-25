@@ -7,50 +7,35 @@ from datetime import datetime, timezone
 
 import pytest
 
-from tests.fakes import FakeContext, FakeLangfuse, FakeLangfuseV4
+from tests.fakes import FakeContext, FakeLangfuseV4, FakeSelfHostedLangfuse
 
 
-def _state(tmp_path):
-    """Create MCP state backed by the v3-shaped fake Langfuse client."""
+@pytest.fixture()
+def state(tmp_path):
+    """Return MCP state backed by the fake Langfuse client."""
     from langfuse_mcp.__main__ import MCPState
 
-    return MCPState(langfuse_client=FakeLangfuse(), dump_dir=str(tmp_path))
+    return MCPState(langfuse_client=FakeLangfuseV4(), dump_dir=str(tmp_path))
 
 
-@pytest.fixture(params=["v3", "v4"], ids=["v3", "v4"])
+@pytest.fixture(params=[FakeSelfHostedLangfuse, FakeLangfuseV4], ids=["legacy", "v3_scores"])
 def score_state(request, tmp_path):
-    """Return MCP state parametrized across v3 and v4 fake client shapes for score tests."""
+    """Return MCP state on a server without and with Scores API v3."""
     from langfuse_mcp.__main__ import MCPState
 
-    client = FakeLangfuse() if request.param == "v3" else FakeLangfuseV4()
-    return MCPState(langfuse_client=client, dump_dir=str(tmp_path))
-
-
-@pytest.fixture(params=["v3", "v4"], ids=["v3", "v4"])
-def annotation_queue_state(request, tmp_path):
-    """Return MCP state parametrized across v3 and v4 fake client shapes for annotation queue tests."""
-    from langfuse_mcp.__main__ import MCPState
-
-    client = FakeLangfuse() if request.param == "v3" else FakeLangfuseV4()
-    return MCPState(langfuse_client=client, dump_dir=str(tmp_path))
-
-
-def _scores_namespace(client):
-    """Return the scores namespace (v4 ``scores`` or v3 ``score_v_2``)."""
-    return getattr(client.api, "scores", None) or client.api.score_v_2
+    return MCPState(langfuse_client=request.param(), dump_dir=str(tmp_path))
 
 
 def _uses_scores_v3(client) -> bool:
-    """Report whether the client reads scores through Scores API v3 (``api.scores_v3``, SDK 4.8.1+)."""
-    return hasattr(client.api, "scores_v3")
+    """Report whether the client reads scores through Scores API v3."""
+    return not isinstance(client, FakeSelfHostedLangfuse)
 
 
 def _last_list_score_kwargs(client) -> dict | None:
-    """Return the kwargs of the last score list call: Scores API v3, else v3 ``last_get_kwargs`` or v4 ``last_get_many_kwargs``."""
+    """Return the kwargs of the last score list call: Scores API v3, or the legacy v2 route."""
     if _uses_scores_v3(client):
         return client.api.scores_v3.calls[-1] if client.api.scores_v3.calls else None
-    namespace = _scores_namespace(client)
-    return getattr(namespace, "last_get_many_kwargs", None) or getattr(namespace, "last_get_kwargs", None)
+    return client.api.scores.last_get_many_kwargs
 
 
 def test_annotation_queue_tools_registered_in_groups():
@@ -65,8 +50,8 @@ def test_annotation_queue_tools_registered_in_groups():
     assert "delete_annotation_queue_assignment" in WRITE_TOOLS
 
 
-def test_annotation_queue_crud_and_assignment(annotation_queue_state):
-    """Annotation queue create/read/update and assignment flow should work on both v3 and v4 clients."""
+def test_annotation_queue_crud_and_assignment(state):
+    """Annotation queue create/read/update and assignment flow should work."""
     from langfuse_mcp.__main__ import (
         create_annotation_queue,
         create_annotation_queue_assignment,
@@ -79,7 +64,6 @@ def test_annotation_queue_crud_and_assignment(annotation_queue_state):
         update_annotation_queue_item,
     )
 
-    state = annotation_queue_state
     ctx = FakeContext(state)
 
     created = asyncio.run(
@@ -126,11 +110,10 @@ def test_annotation_queue_crud_and_assignment(annotation_queue_state):
     assert unassigned["metadata"]["deleted"] is True
 
 
-def test_create_annotation_queue_omits_score_config_ids_as_empty_list(annotation_queue_state):
-    """Omitted ``score_config_ids`` must reach the SDK as ``[]`` (real v3 + v4 reject ``None``)."""
+def test_create_annotation_queue_omits_score_config_ids_as_empty_list(state):
+    """Omitted ``score_config_ids`` must reach the SDK as ``[]`` (the SDK rejects ``None``)."""
     from langfuse_mcp.__main__ import create_annotation_queue
 
-    state = annotation_queue_state
     ctx = FakeContext(state)
 
     result = asyncio.run(create_annotation_queue(ctx, name="bare-queue"))
@@ -140,8 +123,8 @@ def test_create_annotation_queue_omits_score_config_ids_as_empty_list(annotation
     assert persisted.score_config_ids == []
 
 
-def test_delete_annotation_queue_item(annotation_queue_state):
-    """delete_annotation_queue_item should remove the item from queue lookups on both v3 and v4 clients."""
+def test_delete_annotation_queue_item(state):
+    """delete_annotation_queue_item should remove the item from queue lookups."""
     from langfuse_mcp.__main__ import (
         create_annotation_queue,
         create_annotation_queue_item,
@@ -149,7 +132,6 @@ def test_delete_annotation_queue_item(annotation_queue_state):
         get_annotation_queue_item,
     )
 
-    state = annotation_queue_state
     ctx = FakeContext(state)
 
     queue = asyncio.run(create_annotation_queue(ctx, name="delete-queue"))
@@ -167,7 +149,7 @@ def test_delete_annotation_queue_item(annotation_queue_state):
 
 
 def test_score_v2_tools(score_state):
-    """Score list and get-by-id tools should return seeded score data on both v3 and v4 clients."""
+    """Score list and get-by-id tools should return seeded score data on both score routes."""
     from langfuse_mcp.__main__ import get_score_v2, list_scores_v2
 
     ctx = FakeContext(score_state)
@@ -181,7 +163,7 @@ def test_score_v2_tools(score_state):
 
 
 def test_list_scores_v2_coerces_iso_timestamps_and_float_value(score_state):
-    """ISO timestamps should be coerced to datetime and value should be float — on both v3/v4 clients."""
+    """ISO timestamps should be coerced to datetime and value should be float on both score routes."""
     from langfuse_mcp.__main__ import list_scores_v2
 
     ctx = FakeContext(score_state)
@@ -212,11 +194,10 @@ def test_list_scores_v2_coerces_iso_timestamps_and_float_value(score_state):
         assert isinstance(passed_kwargs.get("value"), float)
 
 
-def test_list_scores_v2_rejects_invalid_timestamp(tmp_path):
+def test_list_scores_v2_rejects_invalid_timestamp(state):
     """Invalid timestamp strings should raise ValueError before API call."""
     from langfuse_mcp.__main__ import list_scores_v2
 
-    state = _state(tmp_path)
     ctx = FakeContext(state)
 
     with pytest.raises(ValueError, match="from_timestamp"):
@@ -224,7 +205,7 @@ def test_list_scores_v2_rejects_invalid_timestamp(tmp_path):
 
 
 def test_list_scores_v2_accepts_datetime_objects(score_state):
-    """Datetime inputs should pass through unchanged on both v3 score_v_2 and v4 scores."""
+    """Datetime inputs should pass through unchanged on both score routes."""
     from langfuse_mcp.__main__ import list_scores_v2
 
     ctx = FakeContext(score_state)
@@ -240,7 +221,7 @@ def test_list_scores_v2_accepts_datetime_objects(score_state):
 
 
 def test_list_scores_v2_keeps_zero_float_filter(score_state):
-    """A valid value=0.0 filter should not be dropped from API kwargs (v3 and v4)."""
+    """A valid value=0.0 filter should not be dropped from API kwargs."""
     from langfuse_mcp.__main__ import list_scores_v2
 
     ctx = FakeContext(score_state)
@@ -253,7 +234,7 @@ def test_list_scores_v2_keeps_zero_float_filter(score_state):
 
 
 def test_list_scores_v2_supports_trace_id_filter(score_state):
-    """trace_id filter should be forwarded to the score client on both v3 and v4."""
+    """trace_id filter should be forwarded to both score routes."""
     from langfuse_mcp.__main__ import list_scores_v2
 
     ctx = FakeContext(score_state)
