@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-26
 ### Changed
 - Removed the code paths for Langfuse SDK 3, which the `langfuse>=4.13.1` requirement already excludes. Tool results and requests do not change. The legacy v1 routes for self-hosted servers stay.
 - The skill publish jobs install skild 0.13.1 from a lockfile (`.github/skild`) instead of the newest version.
@@ -35,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On servers without the v2 API, `fetch_observations` and the route-decision tools ask for at most 100 rows per page and report `next_page`, also when `limit` is higher. `summarize_route_decisions` sent its default `limit` of 200 to the v1 route.
 - `fetch_traces`, `get_session_details` and `get_user_sessions` with `include_observations` ignore observations of other traces. One such row failed the whole call.
 - The error for a scan that reaches its request limit no longer tells you to narrow a query in tools without a parameter for that, such as `fetch_trace` and `get_session_details`. It names the tools that read page by page.
+
 
 ## [0.14.0] - 2026-10-25
 ### Changed
