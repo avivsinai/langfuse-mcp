@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.16.0] - 2026-12-27
 ### Changed
 - The README names the supported servers: Langfuse Cloud, self-hosted servers with Observations API v2, and self-hosted Langfuse 3.35.0 or newer. Langfuse 2.x and 3.0 to 3.34 are not supported.
 - With `output_mode="full_json_string"`, a paginated list with more rows ends with a note row: `{"_note": "...", "next_page": 2}`. The string has no metadata, so a page looked like the complete list. A complete list and the last page do not change. If you parse this output, remove the row that has `_note`.
@@ -21,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `list_dataset_items`, and `list_dataset_run_items` on servers without the Experiments API, return `metadata.next_page`. Only `total` showed that more items exist.
 - `fetch_trace` without `include_observations` returns `observations: []` on Langfuse older than 3.166. These servers ignore the request to leave observations out, so the answer had all of them.
 - `fetch_traces(metadata=...)` compares JSON types. `{"num": 1}` also returned traces with `true`, `{"flag": true}` also returned `1`, and `{"key": null}` returned every trace without the key. `1` and `1.0` stay equal. On Observations API v2 this applies to null and nested values; the server compares the others.
+
 
 ## [0.15.0] - 2026-12-26
 ### Changed
