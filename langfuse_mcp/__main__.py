@@ -3162,7 +3162,7 @@ def summarize_route_decisions(
         if pagination.get("next_page") is not None:
             metadata_block["next_page"] = pagination["next_page"]
         if pagination.get("filtered_count") is not None:
-            metadata_block["filtered_count"] = pagination["filtered_count"]
+            metadata_block["filtered_count"] = len(decisions)
 
         return {"data": result, "metadata": metadata_block}
     except Exception:

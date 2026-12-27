@@ -553,6 +553,7 @@ def test_summarize_route_decisions_counts_all_on_the_legacy_route(state):
     one_page = asyncio.run(summarize_route_decisions(FakeContext(state), age=10, limit=50))
 
     assert result["data"]["total_decisions"] == result["data"]["provider_counts"]["canva"] == 250
+    assert result["metadata"]["filtered_count"] == 250
     assert max(limits) == 100
     assert one_page["data"]["page_decisions"] == 50
     assert "total_decisions" not in one_page["data"]
