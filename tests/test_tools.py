@@ -539,20 +539,23 @@ def test_get_route_decision_walks_pages_on_the_legacy_route(state):
     assert len(v2_calls) == 1, "the v2 route answered 404 for the first page and was tried again"
 
 
-def test_summarize_route_decisions_default_limit_fits_the_legacy_route(state):
-    """The default limit of 200 is over the v1 maximum, so the legacy route is read in pages of 100."""
+def test_summarize_route_decisions_counts_all_on_the_legacy_route(state):
+    """A summary of the first page must not call its count the total; the v1 route rejects a limit over 100."""
     from langfuse_mcp.__main__ import summarize_route_decisions
 
     client = state.langfuse_client
     _seed_route_decision_observations(client)
     decision = client._store.observations["route_ok"].__dict__
     limits = []
-    client.api.legacy.observations_v1.get_many = _serve_v1_pages([{**decision, "id": f"route_{number}"} for number in range(150)], limits)
+    client.api.legacy.observations_v1.get_many = _serve_v1_pages([{**decision, "id": f"route_{number}"} for number in range(250)], limits)
 
     result = asyncio.run(summarize_route_decisions(FakeContext(state), age=10))
+    one_page = asyncio.run(summarize_route_decisions(FakeContext(state), age=10, limit=50))
 
-    assert limits == [100, 100], "the v1 route rejects a limit over 100"
-    assert result["data"]["total_decisions"] == 150
+    assert result["data"]["total_decisions"] == result["data"]["provider_counts"]["canva"] == 250
+    assert max(limits) == 100
+    assert one_page["data"]["page_decisions"] == 50
+    assert "total_decisions" not in one_page["data"]
 
 
 def test_get_route_decision_returns_metadata_decision(observation_state):

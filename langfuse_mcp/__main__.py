@@ -1415,7 +1415,8 @@ def _list_observations(
 
     if metadata:
         items = [item for item in items if _metadata_matches(item, metadata)]
-        pagination = {**pagination, "filtered_count": len(items)}
+        # The server's total counts the rows before the metadata filter.
+        pagination = {**pagination, "total": None, "filtered_count": len(items)}
 
     return items, pagination
 
@@ -3052,29 +3053,48 @@ def summarize_route_decisions(
     capability_id: str | None = Field(None, description="Optional route-decision metadata capability_id filter"),
     max_confidence: float = Field(0.5, description="Confidence threshold used for low-confidence counts", ge=0.0, le=1.0),
     page: int = Field(1, description="Page number for pagination (starts at 1)"),
-    limit: int = Field(200, description="Maximum number of route decisions to summarize from the current page"),
+    limit: int | None = Field(None, description="Summarize only one page of this many route decisions. By default, all are counted"),
 ) -> ResponseDict:
-    """Summarize generic route decisions for a trace, session, router, provider, or capability."""
+    """Summarize generic route decisions for a trace, session, router, provider, or capability.
+
+    ``total_decisions`` counts every matching decision. With ``limit``, or a ``page`` after the first, the summary covers one page;
+    if that page does not hold every decision, ``page_decisions`` gives its count instead of ``total_decisions``.
+    """
     state = cast(MCPState, ctx.request_context.lifespan_context)
     normalized_threshold = _normalize_field_default(max_confidence)
     if normalized_threshold is None:
         normalized_threshold = 0.5
+    if limit is None and page > 1:
+        limit = 200
 
     try:
-        decisions, pagination, metadata_filter = _list_route_decision_records(
-            _resolve_client(state, ctx),
-            age=age,
-            trace_id=trace_id,
-            decision_id=None,
-            session_id=session_id,
-            router_name=router_name,
-            provider=provider,
-            capability_id=capability_id,
-            execution_type=None,
-            callable=None,
-            page=page,
-            limit=limit,
-        )
+        by_id: dict[Any, dict[str, Any]] = {}
+        # Without a limit, v2 returns every decision as page 1 and the v1 route one server page at a time.
+        for number in range(page, page + V2_PAGE_WALK_MAX):
+            page_decisions, pagination, metadata_filter = _list_route_decision_records(
+                _resolve_client(state, ctx),
+                age=age,
+                trace_id=trace_id,
+                decision_id=None,
+                session_id=session_id,
+                router_name=router_name,
+                provider=provider,
+                capability_id=capability_id,
+                execution_type=None,
+                callable=None,
+                page=number,
+                limit=limit,
+            )
+            by_id.update({decision["observation_id"]: decision for decision in page_decisions})
+            if limit is not None or pagination.get("next_page") is None:
+                break
+        else:
+            raise RuntimeError(
+                f"{ERR_V2_PAGE_LIMIT}: counted {len(by_id)} route decisions in {V2_PAGE_WALK_MAX} pages and more remain. "
+                "Lower age, or pass limit to summarize one page."
+            )
+        decisions = list(by_id.values())
+        is_complete = page == 1 and pagination.get("next_page") is None
         confidences = [value for value in (_confidence_value(decision) for decision in decisions) if value is not None]
         low_confidence_count = sum(1 for value in confidences if value <= normalized_threshold)
         uncallable_count = sum(1 for decision in decisions if decision.get("callable") is False)
@@ -3099,7 +3119,7 @@ def summarize_route_decisions(
         }
         result = {
             "schema_version": ROUTE_DECISION_SCHEMA_VERSION,
-            "total_decisions": len(decisions),
+            "total_decisions" if is_complete else "page_decisions": len(decisions),
             "router_counts": _count_by_key(decisions, "router_name"),
             "provider_counts": _count_by_key(decisions, "provider"),
             "capability_counts": _count_by_key(decisions, "capability_id"),

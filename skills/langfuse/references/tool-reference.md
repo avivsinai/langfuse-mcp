@@ -169,7 +169,7 @@ These tools read SPAN observations whose metadata has `schema_version="mcp.route
 |------|------------------------|
 | `find_route_decisions` | List decisions; also accepts `decision_id`, `page=1`, `limit=50`, and `output_mode="compact"`. |
 | `get_route_decision` | Fetch one decision by required `decision_id`; accepts `age` and `output_mode`. |
-| `summarize_route_decisions` | Count decisions by router, provider, capability, and callable state; report confidence. Accepts `max_confidence=0.5`, `page=1`, and `limit=200`. |
+| `summarize_route_decisions` | Count decisions by router, provider, capability, and callable state; report confidence. `total_decisions` counts all of them. Accepts `max_confidence=0.5`. With `limit` it summarizes one page, and `page_decisions` replaces `total_decisions` when that page does not hold all decisions. |
 | `find_low_confidence_route_decisions` | Find decisions at or below `max_confidence=0.5`; `include_uncallable=True` also includes uncallable decisions. Accepts `page=1`, `limit=50`, and `output_mode`. |
 
 ---
