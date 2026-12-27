@@ -686,7 +686,7 @@ With `operator="="` and `value`, an omitted `data_type` defaults to `NUMERIC`; p
 | `query_metrics` | Aggregate a required `view` (`observations`, `scores-numeric`, or `scores-categorical`) and required `metrics` list. Optional `dimensions`, `filters`, `age`, `from_timestamp`, `to_timestamp`, `time_granularity`, `order_by`, and `output_mode="compact"`. |
 | `get_metrics_schema` | Read the supported views, measures, dimensions, filter operators, and query shape. |
 
-Use `get_metrics_schema` before building a new query. `query_metrics` defaults to a 24-hour window when no time range is given. The v2 metrics endpoint is Cloud-only; a server that returns 404 can use the legacy metrics route.
+Use `get_metrics_schema` before building a new query. `query_metrics` defaults to a 24-hour window when no time range is given. The v2 metrics endpoint is Cloud-only; a server that returns 404 or 501 can use the legacy metrics route.
 
 ---
 

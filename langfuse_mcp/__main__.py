@@ -5958,7 +5958,7 @@ def query_metrics(
     Per-parameter contracts live in the Field descriptions above.
 
     Notes:
-        - The v2 metrics endpoint is Langfuse Cloud-only; self-hosted instances may return 404.
+        - The v2 metrics endpoint is Langfuse Cloud-only; self-hosted instances may return 404 or 501.
         - Recently-ingested data can lag (OTEL ingestion delay up to ~10 minutes).
         - High-cardinality fields (id, traceId, userId, sessionId) must be filters, not dimensions.
     """
@@ -6155,7 +6155,7 @@ scores: id, traceId, userId, sessionId, observationId
 - `order_by`: list of {field, direction} (optional)
 
 ## Notes
-- The v2 metrics endpoint is Langfuse Cloud-only; self-hosted instances may return 404.
+- The v2 metrics endpoint is Langfuse Cloud-only; self-hosted instances may return 404 or 501.
 - Recently-ingested data can lag (OTEL ingestion delay up to ~10 minutes).
 """
 
