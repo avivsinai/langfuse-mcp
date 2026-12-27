@@ -147,6 +147,42 @@ async def test_tool_errors_reach_client_without_upstream_response(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_unknown_server_answer_names_the_missing_fields_without_values(tmp_path):
+    """An old server omits fields the SDK requires. The client needs the reason, but not the values in the validation error."""
+
+    class OldServer(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({"data": [{"id": "marker-id", "name": ["marker-name"]}], "meta": {}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    upstream = HTTPServer(("127.0.0.1", 0), OldServer)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    params = _dummy_langfuse_server_params(
+        host=f"http://127.0.0.1:{upstream.server_port}",
+        env={"LANGFUSE_MCP_LOG_FILE": str(tmp_path / "server.log")},
+    )
+    try:
+        async with graceful_mcp_client(params) as client:
+            result = await client.call_tool("list_datasets", {})
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+
+    text = result.content[0].text
+    assert result.is_error
+    assert "required fields are missing" in text and "limit" in text
+    assert "3.35.0 or newer" in text
+    assert "marker" not in text
+
+
+@pytest.mark.asyncio
 async def test_http_caller_reads_only_the_project_of_its_own_credentials(tmp_path):
     """The SDK shares one client per public key, so a wrong secret must not read with the right one."""
     projects = {"dummy_public_key:dummy_secret_key": "startup", "pk-a:sk-a": "a", "pk-b:sk-b": "b"}

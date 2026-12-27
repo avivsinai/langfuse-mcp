@@ -30,7 +30,7 @@ from cachetools import LRUCache
 from langfuse import Langfuse
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import AfterValidator, BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field, ValidationError
 
 from langfuse_mcp import _compat
 
@@ -815,11 +815,22 @@ def _extract_items_from_response(response: Any) -> tuple[list[Any], dict[str, An
     return [response], {}
 
 
+def _json_equal(left: Any, right: Any) -> bool:
+    """Compare two JSON values by JSON type: ``True`` is not ``1`` (Python says it is), while ``1`` equals ``1.0``."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_json_equal(value, right[key]) for key, value in left.items())
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(map(_json_equal, left, right))
+    return left == right
+
+
 def _metadata_matches(item: Any, metadata_filter: dict[str, Any]) -> bool:
-    """Determine whether the provided item matches the requested metadata filter."""
+    """Return True when the item has every key of the filter with an equal JSON value; a null value needs the key too."""
     item_dict = _sdk_object_to_python(item)
     metadata = item_dict.get("metadata") or {}
-    return all(metadata.get(key) == value for key, value in metadata_filter.items())
+    return all(key in metadata and _json_equal(metadata[key], value) for key, value in metadata_filter.items())
 
 
 # Observations API v2 (GET /api/public/v2/observations) replaces the trace, session and v1
@@ -830,6 +841,8 @@ V2_SCAN_MAX_REQUESTS = 50
 V2_MAX_LIMIT = 1000
 SCORES_V3_MAX_LIMIT = 100
 LEGACY_MAX_LIMIT = 100  # The v1 routes reject a larger limit.
+# The first server whose traces, observations and sessions have every field the SDK models require (sessions got ``environment``).
+MIN_SERVER_VERSION = "3.35.0"
 # Session tools list every trace, but read observations only for the newest ones.
 SESSION_OBSERVATION_TRACES = 100
 # Observations are read for this many traces at once; the ids travel in the URL, so the number keeps it short.
@@ -857,6 +870,14 @@ def _route_missing(exc: Exception) -> bool:
     return getattr(exc, "status_code", None) in (404, 405)
 
 
+def _v2_not_served(exc: Exception) -> bool:
+    """Return True when the server does not serve Observations or Metrics API v2.
+
+    Self-hosted Langfuse 3.143 to 3.158 answers 501 on these routes. Every other version without them answers 404.
+    """
+    return _route_missing(exc) or getattr(exc, "status_code", None) == 501
+
+
 class LegacyRouteUnavailableError(RuntimeError):
     """The installed Langfuse SDK has no client method for a legacy route.
 
@@ -872,7 +893,8 @@ class LegacyRouteUnavailableError(RuntimeError):
         """Name the missing ``client.api`` method."""
         super().__init__(
             f"The installed Langfuse SDK has no api.{path}: Langfuse Python SDK 5 removed the legacy routes "
-            "(Langfuse Cloud removes them on 2026-11-16)"
+            "(Langfuse Cloud removes them on 2026-11-16). For a self-hosted Langfuse 3 server, install langfuse<5: "
+            "uvx --with 'langfuse<5' langfuse-mcp"
         )
         self.path = path
 
@@ -1169,6 +1191,49 @@ def _observations_omitted_metadata(traces: list[Any]) -> dict[str, Any]:
     }
 
 
+def _legacy_page(
+    list_method: Callable[..., Any], *, limit: int, page: int, metadata: dict[str, Any] | None = None, **params: Any
+) -> tuple[list[Any], dict[str, Any]]:
+    """Return one page of a v1 listing, from several server pages when one does not hold ``limit`` rows.
+
+    ``next_page`` counts pages of ``limit`` rows, whatever the size of the server pages. The v1 routes
+    of older servers cannot filter metadata, so with ``metadata`` the scan starts at the newest row and
+    ``page`` and ``limit`` count matches, as on v2. It raises at the request cap instead of returning
+    an incomplete page.
+    """
+    params = {key: value for key, value in params.items() if value is not None}
+    size, first, skip = limit, page, 0
+    if metadata:
+        size, first, skip = LEGACY_MAX_LIMIT, 1, (page - 1) * limit
+    elif limit > LEGACY_MAX_LIMIT:
+        size = LEGACY_MAX_LIMIT
+        first, skip = (page - 1) * limit // size + 1, (page - 1) * limit % size
+    end = skip + limit
+    rows: dict[Any, Any] = {}
+    for number in range(first, first + V2_SCAN_MAX_REQUESTS):
+        items, pagination = _extract_items_from_response(list_method(**params, limit=size, page=number))
+        for item in map(_sdk_object_to_python, items):
+            if not metadata or _metadata_matches(item, metadata):
+                rows.setdefault(item.get("id"), item)  # A new row shifts the pages and repeats a row.
+        more = _error_scan_next("page", pagination, number) is not None
+        # Only one match past the page proves that a next page of matches exists.
+        if not more or len(rows) >= end + bool(metadata):
+            break
+    else:
+        if len(rows) < end:
+            found = f" from the newest and found {len(rows)} that match the metadata filter" if metadata else ""
+            retry = (
+                f"Retry with page=1 and limit={len(rows)} to get these matches, or lower age" if metadata and rows else "Lower age or limit"
+            )
+            raise RuntimeError(f"{ERR_V2_SCAN_LIMIT}: read {V2_SCAN_MAX_REQUESTS * size} rows{found}, but more rows remain. {retry}.")
+    found_rows = list(rows.values())[skip:end]
+    result: dict[str, Any] = {"next_page": page + 1 if more or len(rows) > end else None, "total": pagination.get("total")}
+    if metadata:
+        # The server's total counts every row, so it is replaced by the number of matches when the scan saw all rows.
+        result.update(total=None if more else len(rows), filtered_count=len(found_rows))
+    return found_rows, result
+
+
 def _list_traces(
     langfuse_client: Any,
     *,
@@ -1202,7 +1267,7 @@ def _list_traces(
                 metadata=metadata,
             )
         except Exception as exc:
-            if not _route_missing(exc):
+            if not _v2_not_served(exc):
                 raise
             logger.info(f"Observations API v2 not served (HTTP {getattr(exc, 'status_code', None)}); listing traces via GET /traces")
 
@@ -1210,8 +1275,6 @@ def _list_traces(
         raise RuntimeError("Unsupported Langfuse client: no trace listing method available")
 
     list_kwargs: dict[str, Any] = {
-        "limit": limit or None,
-        "page": page or None,
         "user_id": user_id,
         "name": name,
         "session_id": session_id,
@@ -1247,8 +1310,7 @@ def _list_traces(
         if include_observations:
             _observation_traces(items)
     else:
-        items, pagination = _extract_items_from_response(list_method(**list_kwargs))
-        pagination = {**pagination, "next_page": _error_scan_next("page", pagination, page or 1)}
+        return _legacy_page(list_method, limit=limit or 50, page=page or 1, metadata=metadata, **list_kwargs)
 
     if metadata:
         items = [item for item in items if _metadata_matches(item, metadata)]
@@ -1313,7 +1375,7 @@ def _list_observations(
             else:
                 rows, next_cursor = _v2_page(v2_method, page=page or 1, limit=limit or 50, **query)
         except Exception as exc:
-            if not _route_missing(exc):
+            if not _v2_not_served(exc):
                 raise
             logger.info(f"Observations API v2 not served (HTTP {getattr(exc, 'status_code', None)}); listing via the v1 route")
         else:
@@ -1355,14 +1417,17 @@ def _list_observations(
 
     list_kwargs = {k: v for k, v in list_kwargs.items() if v is not None}
 
-    response = method(**list_kwargs)
-    items, pagination = _extract_items_from_response(response)
+    if mode == "page" and limit is not None:
+        return _legacy_page(method, **{**list_kwargs, "limit": limit or 50, "page": page or 1, "metadata": metadata})
+
+    items, pagination = _extract_items_from_response(method(**list_kwargs))
     if mode == "page":
         pagination = {**pagination, "next_page": _error_scan_next(mode, pagination, page or 1)}
 
     if metadata:
         items = [item for item in items if _metadata_matches(item, metadata)]
-        pagination = {**pagination, "filtered_count": len(items)}
+        # The server's total counts the rows before the metadata filter.
+        pagination = {**pagination, "total": None, "filtered_count": len(items)}
 
     return items, pagination
 
@@ -1383,7 +1448,7 @@ def _get_observation(langfuse_client: Any, observation_id: str) -> Any:
                 filters=[{"type": "string", "column": "id", "operator": "=", "value": observation_id}],
             )
         except Exception as exc:
-            if not _route_missing(exc):
+            if not _v2_not_served(exc):
                 raise
             logger.info(
                 f"Observations API v2 not served (HTTP {getattr(exc, 'status_code', None)}); fetching the observation via the v1 route"
@@ -1413,7 +1478,7 @@ def _error_scan_list_method(langfuse_client: Any) -> tuple[Callable[..., Any], s
     """Select the listing callable for the internal error scan.
 
     Prefers the cursor-based V2 endpoint; falls back to the page-based V1 route only when no
-    cursor capability exists (or the endpoint answers 404/405). Auth errors, timeouts, and other
+    cursor capability exists (or the server does not serve the endpoint). Auth errors, timeouts, and other
     failures propagate — never silently truncated.
     """
     cursor_method = _compat.get_sdk_method(langfuse_client, "observations.get_many")
@@ -1519,8 +1584,7 @@ def _scan_error_observations(
                 cursor_or_page=cursor_or_page,
             )
         except Exception as exc:
-            status = getattr(exc, "status_code", None)
-            if mode == "cursor" and status in (404, 405):
+            if mode == "cursor" and _v2_not_served(exc):
                 # Switch only to a CONFIRMED (signature-verified) page-mode route. If none
                 # exists, propagate the original error. No repeated cursor fallback.
                 fallback = _compat.get_observations_list_method(langfuse_client)
@@ -1808,7 +1872,7 @@ def _get_trace(langfuse_client: Any, trace_id: str, include_observations: bool) 
         try:
             return _get_trace_v2(langfuse_client, v2_method, trace_id, include_observations)
         except Exception as exc:
-            if not _route_missing(exc):
+            if not _v2_not_served(exc):
                 raise
             logger.info(
                 f"Observations API v2 not served (HTTP {getattr(exc, 'status_code', None)}); fetching the trace via GET /traces/{{id}}"
@@ -1894,22 +1958,15 @@ def _list_sessions(
         try:
             return _list_sessions_v2(v2_method, limit=limit or 50, page=page or 1, from_timestamp=from_timestamp)
         except Exception as exc:
-            if not _route_missing(exc):
+            if not _v2_not_served(exc):
                 raise
             logger.info(f"Observations API v2 not served (HTTP {getattr(exc, 'status_code', None)}); listing sessions via GET /sessions")
 
     if not hasattr(langfuse_client, "api") or not hasattr(langfuse_client.api, "sessions"):
         raise RuntimeError("Unsupported Langfuse client: no session listing method available")
 
-    list_kwargs: dict[str, Any] = {
-        "limit": limit or None,
-        "page": page or None,
-        "from_timestamp": from_timestamp,
-    }
-    list_kwargs = {k: v for k, v in list_kwargs.items() if v is not None}
-
-    response = _legacy_route(langfuse_client, "sessions.list")(**list_kwargs)
-    return _extract_items_from_response(response)
+    list_method = _legacy_route(langfuse_client, "sessions.list")
+    return _legacy_page(list_method, limit=limit or 50, page=page or 1, from_timestamp=from_timestamp)
 
 
 def truncate_large_strings(
@@ -2193,6 +2250,7 @@ def process_data_with_mode(
     output_mode: OUTPUT_MODE_LITERAL | OutputMode,
     base_filename_prefix: str,
     state: "MCPState",
+    pagination: dict[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any] | None]:
     """Process data according to the specified output mode.
 
@@ -2201,6 +2259,7 @@ def process_data_with_mode(
         output_mode: The output mode to use
         base_filename_prefix: Prefix for filename when using full_json_file mode
         state: MCPState with configuration
+        pagination: Pagination of a listing. A JSON string has no metadata, so a list with a next page ends with a note row
 
     Returns:
         Tuple of (processed data, optional metadata additions)
@@ -2217,6 +2276,10 @@ def process_data_with_mode(
         }
 
     if mode == OutputMode.FULL_JSON_STRING:
+        next_page = (pagination or {}).get("next_page")
+        if next_page is not None:
+            note = f"This is not a row. More rows exist: request page={next_page} with the same limit."
+            data = [*data, {"_note": note, "next_page": next_page}]
         return serialize_full_json_string(data), None
 
     if mode == OutputMode.FULL_JSON_FILE:
@@ -2525,7 +2588,7 @@ def fetch_traces(
         # Process based on output mode
         mode = _ensure_output_mode(output_mode)
         base_filename_prefix = "traces"
-        processed_data, file_meta = process_data_with_mode(raw_traces, mode, base_filename_prefix, state)
+        processed_data, file_meta = process_data_with_mode(raw_traces, mode, base_filename_prefix, state, pagination)
 
         logger.info(f"Found {len(raw_traces)} traces, returning with output_mode={mode}, include_observations={include_observations}")
 
@@ -2619,6 +2682,10 @@ def fetch_trace(
         if not isinstance(raw_trace, dict):
             logger.debug("Trace response normalized into dictionary structure")
             raw_trace = _sdk_object_to_python({"trace": raw_trace})
+
+        if not include_observations and raw_trace.get("observations"):
+            # Langfuse before 3.166 ignores the ``fields`` parameter; newer servers answer with an empty list.
+            raw_trace["observations"] = []
 
         # If include_observations is True and the API did not hydrate them, fetch and embed
         if include_observations and raw_trace:
@@ -2726,7 +2793,7 @@ def fetch_observations(
         # Process based on output mode
         mode = _ensure_output_mode(output_mode)
         base_filename_prefix = f"observations_{type or 'all'}"
-        processed_data, file_meta = process_data_with_mode(raw_observations, mode, base_filename_prefix, state)
+        processed_data, file_meta = process_data_with_mode(raw_observations, mode, base_filename_prefix, state, pagination)
 
         logger.info(f"Found {len(raw_observations)} observations, returning with output_mode={mode}")
 
@@ -2903,7 +2970,7 @@ def find_route_decisions(
         )
 
         mode = _ensure_output_mode(output_mode)
-        processed_data, file_meta = process_data_with_mode(decisions, mode, "route_decisions", state)
+        processed_data, file_meta = process_data_with_mode(decisions, mode, "route_decisions", state, pagination)
         logger.info(f"Found {len(decisions)} route decisions, returning with output_mode={mode}")
 
         if mode == OutputMode.FULL_JSON_STRING:
@@ -3006,29 +3073,48 @@ def summarize_route_decisions(
     capability_id: str | None = Field(None, description="Optional route-decision metadata capability_id filter"),
     max_confidence: float = Field(0.5, description="Confidence threshold used for low-confidence counts", ge=0.0, le=1.0),
     page: int = Field(1, description="Page number for pagination (starts at 1)"),
-    limit: int = Field(200, description="Maximum number of route decisions to summarize from the current page"),
+    limit: int | None = Field(None, description="Summarize only one page of this many route decisions. By default, all are counted"),
 ) -> ResponseDict:
-    """Summarize generic route decisions for a trace, session, router, provider, or capability."""
+    """Summarize generic route decisions for a trace, session, router, provider, or capability.
+
+    ``total_decisions`` counts every matching decision. With ``limit``, or a ``page`` after the first, the summary covers one page;
+    if that page does not hold every decision, ``page_decisions`` gives its count instead of ``total_decisions``.
+    """
     state = cast(MCPState, ctx.request_context.lifespan_context)
     normalized_threshold = _normalize_field_default(max_confidence)
     if normalized_threshold is None:
         normalized_threshold = 0.5
+    if limit is None and page > 1:
+        limit = 200
 
     try:
-        decisions, pagination, metadata_filter = _list_route_decision_records(
-            _resolve_client(state, ctx),
-            age=age,
-            trace_id=trace_id,
-            decision_id=None,
-            session_id=session_id,
-            router_name=router_name,
-            provider=provider,
-            capability_id=capability_id,
-            execution_type=None,
-            callable=None,
-            page=page,
-            limit=limit,
-        )
+        by_id: dict[Any, dict[str, Any]] = {}
+        # Without a limit, v2 returns every decision as page 1 and the v1 route one server page at a time.
+        for number in range(page, page + V2_PAGE_WALK_MAX):
+            page_decisions, pagination, metadata_filter = _list_route_decision_records(
+                _resolve_client(state, ctx),
+                age=age,
+                trace_id=trace_id,
+                decision_id=None,
+                session_id=session_id,
+                router_name=router_name,
+                provider=provider,
+                capability_id=capability_id,
+                execution_type=None,
+                callable=None,
+                page=number,
+                limit=limit,
+            )
+            by_id.update({decision["observation_id"]: decision for decision in page_decisions})
+            if limit is not None or pagination.get("next_page") is None:
+                break
+        else:
+            raise RuntimeError(
+                f"{ERR_V2_PAGE_LIMIT}: counted {len(by_id)} route decisions in {V2_PAGE_WALK_MAX} pages and more remain. "
+                "Lower age, or pass limit to summarize one page."
+            )
+        decisions = list(by_id.values())
+        is_complete = page == 1 and pagination.get("next_page") is None
         confidences = [value for value in (_confidence_value(decision) for decision in decisions) if value is not None]
         low_confidence_count = sum(1 for value in confidences if value <= normalized_threshold)
         uncallable_count = sum(1 for decision in decisions if decision.get("callable") is False)
@@ -3053,7 +3139,7 @@ def summarize_route_decisions(
         }
         result = {
             "schema_version": ROUTE_DECISION_SCHEMA_VERSION,
-            "total_decisions": len(decisions),
+            "total_decisions" if is_complete else "page_decisions": len(decisions),
             "router_counts": _count_by_key(decisions, "router_name"),
             "provider_counts": _count_by_key(decisions, "provider"),
             "capability_counts": _count_by_key(decisions, "capability_id"),
@@ -3076,7 +3162,7 @@ def summarize_route_decisions(
         if pagination.get("next_page") is not None:
             metadata_block["next_page"] = pagination["next_page"]
         if pagination.get("filtered_count") is not None:
-            metadata_block["filtered_count"] = pagination["filtered_count"]
+            metadata_block["filtered_count"] = len(decisions)
 
         return {"data": result, "metadata": metadata_block}
     except Exception:
@@ -3138,7 +3224,7 @@ def find_low_confidence_route_decisions(
                 filtered_decisions.append(decision)
 
         mode = _ensure_output_mode(output_mode)
-        processed_data, file_meta = process_data_with_mode(filtered_decisions, mode, "low_confidence_route_decisions", state)
+        processed_data, file_meta = process_data_with_mode(filtered_decisions, mode, "low_confidence_route_decisions", state, pagination)
         if mode == OutputMode.FULL_JSON_STRING:
             return processed_data
 
@@ -3219,7 +3305,7 @@ def fetch_sessions(
         # Process based on output mode
         base_filename_prefix = "sessions"
         mode = _ensure_output_mode(output_mode)
-        sessions_payload, file_meta = process_data_with_mode(raw_sessions, mode, base_filename_prefix, state)
+        sessions_payload, file_meta = process_data_with_mode(raw_sessions, mode, base_filename_prefix, state, pagination)
 
         logger.info(f"Found {len(raw_sessions)} sessions, returning with output_mode={mode}")
 
@@ -4513,10 +4599,11 @@ def list_dataset_items(
         response = _resolve_client(state, ctx).api.dataset_items.list(**api_kwargs)
 
         items, pagination = _extract_items_from_response(response)
+        pagination["next_page"] = _error_scan_next("page", pagination, page)
         raw_items = [_sdk_object_to_python(item) for item in items]
 
         mode = _ensure_output_mode(output_mode)
-        processed_items, file_meta = process_data_with_mode(raw_items, mode, f"dataset_items_{dataset_name}", state)
+        processed_items, file_meta = process_data_with_mode(raw_items, mode, f"dataset_items_{dataset_name}", state, pagination)
 
         logger.info(f"Listed {len(raw_items)} items from dataset '{dataset_name}' (page={page}, limit={limit})")
 
@@ -4531,6 +4618,8 @@ def list_dataset_items(
             "total": pagination.get("total"),
             "output_mode": mode.value,
         }
+        if pagination["next_page"] is not None:
+            metadata_block["next_page"] = pagination["next_page"]
         if file_meta:
             metadata_block.update(file_meta)
 
@@ -5051,10 +5140,13 @@ def list_dataset_run_items(
             except Exception as exc:
                 _legacy_experiment_read_error(exc, has_probe=methods is not None)
             items, pagination = _extract_items_from_response(response)
+            pagination["next_page"] = _error_scan_next("page", pagination, page)
             raw_items = [_sdk_object_to_python(item) for item in items]
 
         mode = _ensure_output_mode(output_mode)
-        processed_items, file_meta = process_data_with_mode(raw_items, mode, f"dataset_run_items_{dataset_id}_{run_name}", state)
+        processed_items, file_meta = process_data_with_mode(
+            raw_items, mode, f"dataset_run_items_{dataset_id}_{run_name}", state, pagination
+        )
 
         logger.info(f"Listed {len(raw_items)} dataset run items for dataset '{dataset_id}' run '{run_name}'")
 
@@ -5866,7 +5958,7 @@ def query_metrics(
     Per-parameter contracts live in the Field descriptions above.
 
     Notes:
-        - The v2 metrics endpoint is Langfuse Cloud-only; self-hosted instances may return 404.
+        - The v2 metrics endpoint is Langfuse Cloud-only; self-hosted instances may return 404 or 501.
         - Recently-ingested data can lag (OTEL ingestion delay up to ~10 minutes).
         - High-cardinality fields (id, traceId, userId, sessionId) must be filters, not dimensions.
     """
@@ -5954,18 +6046,18 @@ def query_metrics(
     try:
         raw = method(query=query_json)
     except Exception as exc:
-        status = getattr(exc, "status_code", None)
-        # v2 metrics is Cloud-only and 404s on self-hosted. The legacy endpoint supports the
+        not_served = _v2_not_served(exc)
+        # v2 metrics is Cloud-only; self-hosted answers 404 or 501. The legacy endpoint supports the
         # same three views (traces excluded — but `view` is already restricted to the v2 set),
-        # so retry legacy on a v2 404 when it is available rather than failing closed.
+        # so retry legacy when it is available rather than failing closed.
         legacy_method = _compat.get_legacy_metrics_method(client) if endpoint_mode == "v2" else None
-        if status == 404 and legacy_method is not None:
+        if not_served and legacy_method is not None:
             _log_metrics_fallback_once()
             raw = legacy_method(query=query_json)
             endpoint_mode = "legacy"
-        elif status == 404:
+        elif not_served:
             raise RuntimeError(
-                "The Langfuse metrics endpoint returned 404. The v2 metrics API is Langfuse Cloud-only "
+                f"The Langfuse metrics endpoint returned {getattr(exc, 'status_code', None)}. The v2 metrics API is Langfuse Cloud-only "
                 "and no legacy metrics endpoint is available on this SDK/instance."
             ) from exc
         else:
@@ -6063,16 +6155,29 @@ scores: id, traceId, userId, sessionId, observationId
 - `order_by`: list of {field, direction} (optional)
 
 ## Notes
-- The v2 metrics endpoint is Langfuse Cloud-only; self-hosted instances may return 404.
+- The v2 metrics endpoint is Langfuse Cloud-only; self-hosted instances may return 404 or 501.
 - Recently-ingested data can lag (OTEL ingestion delay up to ~10 minutes).
 """
+
+
+def _describe_unknown_answer(exc: ValidationError) -> str:
+    """Name the fields the Langfuse server did not send. The error also quotes the values it did send, so its own text is not used."""
+    errors = exc.errors(include_input=False, include_context=False, include_url=False)
+    missing = sorted({str(error["loc"][-1]) for error in errors if error["type"] == "missing" and error["loc"]})
+    reasons = [f"{len(missing)} required fields are missing ({', '.join(missing)})"] if missing else []
+    if other := sum(error["type"] != "missing" for error in errors):
+        reasons.append(f"{other} values have an unexpected type")
+    return (
+        f"The Langfuse server answered in a form that this version does not know: {' and '.join(reasons)}. "
+        f"A self-hosted server must be Langfuse {MIN_SERVER_VERSION} or newer."
+    )
 
 
 def _report_tool_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
     """Re-raise this server's own errors as ``ToolError``, the only type whose text the MCP SDK sends to the client.
 
     The builtin types match exactly because subclasses can carry upstream data: a pydantic
-    ``ValidationError`` is a ``ValueError`` that quotes the response. The text of an SDK
+    ``ValidationError`` is a ``ValueError`` that quotes the response, so only its field names are sent. The text of an SDK
     ``ApiError`` holds the response headers and body, so only its HTTP status is sent.
     """
 
@@ -6083,6 +6188,8 @@ def _report_tool_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
         except Exception as exc:
             if type(exc) in (ValueError, TypeError, LookupError, RuntimeError, ErrorScanLimitError, LegacyRouteUnavailableError):
                 raise ToolError(str(exc)) from exc
+            if isinstance(exc, ValidationError):
+                raise ToolError(_describe_unknown_answer(exc)) from exc
             status = getattr(exc, "status_code", None)
             if status is not None:
                 raise ToolError(f"Langfuse API request failed with HTTP status {status}") from exc

@@ -42,7 +42,7 @@ Filter behavior depends on the Langfuse API:
 |--------|---------------|
 | `name` | Passed to Langfuse API (behavior varies by endpoint) |
 | `tags` | Comma-separated, passed to Langfuse API |
-| `metadata` | Exact key/value match, top-level keys only |
+| `metadata` | Top-level keys only. Exact JSON value: `1` does not match `true` or `"1"`, and `null` needs the key |
 | `user_id`, `session_id`, `trace_id` | Exact match |
 
 **Note:** `list_prompts` uses exact name matching. Other tools pass filters to the Langfuse API.
@@ -59,7 +59,12 @@ Some tools support pagination via `page` and `limit` parameters. Check individua
 
 Other tools do not accept `page` and `limit`.
 
-On a server without Observations API v2, `fetch_observations` and the routing tools return at most 100 rows per page, also when `limit` is higher.
+Use `metadata.next_page` to continue. Keep `limit` the same from page to page.
+
+On a server without Observations API v2:
+
+- A metadata filter (`fetch_traces` and the routing tools) searches the newest 5,000 rows. If it needs more, it fails with `ERR_LANGFUSE_V2_SCAN_LIMIT` and says how to get the matches it found.
+- Langfuse 3 returns metadata text that is valid JSON as its JSON value. Text `"1"` comes back as `1` and text `"true"` as `true`, so filter for those values.
 
 **Tip:** For large results, use `output_mode="full_json_file"` to avoid context overflow.
 
@@ -164,7 +169,7 @@ These tools read SPAN observations whose metadata has `schema_version="mcp.route
 |------|------------------------|
 | `find_route_decisions` | List decisions; also accepts `decision_id`, `page=1`, `limit=50`, and `output_mode="compact"`. |
 | `get_route_decision` | Fetch one decision by required `decision_id`; accepts `age` and `output_mode`. |
-| `summarize_route_decisions` | Count decisions by router, provider, capability, and callable state; report confidence. Accepts `max_confidence=0.5`, `page=1`, and `limit=200`. |
+| `summarize_route_decisions` | Count decisions by router, provider, capability, and callable state; report confidence. `total_decisions` counts all of them. Accepts `max_confidence=0.5`. With `limit` it summarizes one page, and `page_decisions` replaces `total_decisions` when that page does not hold all decisions. |
 | `find_low_confidence_route_decisions` | Find decisions at or below `max_confidence=0.5`; `include_uncallable=True` also includes uncallable decisions. Accepts `page=1`, `limit=50`, and `output_mode`. |
 
 ---
@@ -681,7 +686,7 @@ With `operator="="` and `value`, an omitted `data_type` defaults to `NUMERIC`; p
 | `query_metrics` | Aggregate a required `view` (`observations`, `scores-numeric`, or `scores-categorical`) and required `metrics` list. Optional `dimensions`, `filters`, `age`, `from_timestamp`, `to_timestamp`, `time_granularity`, `order_by`, and `output_mode="compact"`. |
 | `get_metrics_schema` | Read the supported views, measures, dimensions, filter operators, and query shape. |
 
-Use `get_metrics_schema` before building a new query. `query_metrics` defaults to a 24-hour window when no time range is given. The v2 metrics endpoint is Cloud-only; a server that returns 404 can use the legacy metrics route.
+Use `get_metrics_schema` before building a new query. `query_metrics` defaults to a 24-hour window when no time range is given. The v2 metrics endpoint is Cloud-only; a server that returns 404 or 501 can use the legacy metrics route.
 
 ---
 
@@ -721,7 +726,7 @@ In `compact` mode, `metadata.truncated` appears when the output shortened or omi
 
 ### For `full_json_string` mode:
 
-Returns a **string** containing serialized JSON (not an object). Parse it if you need structured access. It has no `metadata`, so no `next_page`: when a listing returns `limit` items, request the next `page` to check for more.
+Returns a **string** containing serialized JSON (not an object). Parse it if you need structured access. It has no `metadata`. When more rows exist, the list of a paginated tool ends with one note row, `{"_note": "...", "next_page": 2}`. It is not a trace, observation or other item: remove it before you count or save rows. A list without the note row is the last page.
 
 ---
 

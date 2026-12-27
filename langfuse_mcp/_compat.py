@@ -144,7 +144,7 @@ def get_observations_v2_method(client: Any) -> Callable[..., Any] | None:
 
     The callable is returned only when its signature shows both ``cursor`` and ``filter``:
     trace, session and by-id lookups need the structured ``filter``. Presence says nothing
-    about the server; a self-hosted Langfuse v3 answers 404/405, which callers handle.
+    about the server; a self-hosted Langfuse v3 answers 404 or 501, which callers handle.
     """
     method = get_sdk_method(client, "observations.get_many")
     if method is not None and method_has_param(method, "cursor") is True and method_has_param(method, "filter") is True:

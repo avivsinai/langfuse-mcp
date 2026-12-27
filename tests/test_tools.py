@@ -539,25 +539,24 @@ def test_get_route_decision_walks_pages_on_the_legacy_route(state):
     assert len(v2_calls) == 1, "the v2 route answered 404 for the first page and was tried again"
 
 
-def test_summarize_route_decisions_default_limit_fits_the_legacy_route(state):
-    """The default limit of 200 is over the v1 maximum, so the legacy route is read in pages of 100."""
+def test_summarize_route_decisions_counts_all_on_the_legacy_route(state):
+    """A summary of the first page must not call its count the total; the v1 route rejects a limit over 100."""
     from langfuse_mcp.__main__ import summarize_route_decisions
 
     client = state.langfuse_client
     _seed_route_decision_observations(client)
+    decision = client._store.observations["route_ok"].__dict__
     limits = []
-
-    def get_many(*, page=None, limit=None, **kwargs):
-        limits.append(limit)
-        return FakePaginatedResponse(data=[client._store.observations["route_ok"].__dict__] * 100, meta={"page": page, "total_pages": 2})
-
-    client.api.legacy.observations_v1.get_many = get_many
+    client.api.legacy.observations_v1.get_many = _serve_v1_pages([{**decision, "id": f"route_{number}"} for number in range(250)], limits)
 
     result = asyncio.run(summarize_route_decisions(FakeContext(state), age=10))
+    one_page = asyncio.run(summarize_route_decisions(FakeContext(state), age=10, limit=50))
 
-    assert limits == [100], "the v1 route rejects a limit over 100"
-    assert result["data"]["total_decisions"] == 100
-    assert result["metadata"]["next_page"] == 2
+    assert result["data"]["total_decisions"] == result["data"]["provider_counts"]["canva"] == 250
+    assert result["metadata"]["filtered_count"] == 250
+    assert max(limits) == 100
+    assert one_page["data"]["page_decisions"] == 50
+    assert "total_decisions" not in one_page["data"]
 
 
 def test_get_route_decision_returns_metadata_decision(observation_state):
@@ -866,6 +865,123 @@ def test_fetch_traces_full_json_string(state):
     assert isinstance(result, str)
     loaded = json.loads(result)
     assert isinstance(loaded, list)
+
+
+def _serve_v1_pages(rows, requests):
+    """Return a v1 list method with the pages and the ``meta`` of Langfuse 3; it records the limit of each request."""
+
+    def list_rows(*, page=1, limit=50, **kwargs):
+        requests.append(limit)
+        start = (page - 1) * limit
+        meta = {"page": page, "limit": limit, "totalItems": len(rows), "totalPages": -(-len(rows) // limit)}
+        return FakePaginatedResponse(data=rows[start : start + limit], meta=meta)
+
+    return list_rows
+
+
+@pytest.mark.parametrize("tool_name", ["fetch_traces", "fetch_sessions", "fetch_observations"])
+def test_limit_over_the_v1_maximum_reads_more_server_pages(state, tool_name):
+    """The v1 routes answer HTTP 400 to a limit over 100, and next_page must count pages of the caller's size."""
+    from langfuse_mcp import __main__ as server
+
+    rows, requests = [{"id": f"row_{number}"} for number in range(280)], []
+    api = state.langfuse_client.api
+    api.trace.list = api.sessions.list = api.legacy.observations_v1.get_many = _serve_v1_pages(rows, requests)
+
+    pages = [asyncio.run(getattr(server, tool_name)(FakeContext(state), age=10, limit=150, page=page)) for page in (1, 2)]
+
+    assert max(requests) <= 100, "the v1 API rejects limit > 100"
+    assert [page["metadata"]["item_count"] for page in pages] == [150, 130]
+    assert [page["metadata"].get("next_page") for page in pages] == [2, None]
+    assert pages[1]["data"][0]["id"] == "row_150"
+
+
+def test_fetch_sessions_reports_the_next_page_on_the_legacy_route(state):
+    """The v1 session listing names only totals, so the tool computes next_page."""
+    from langfuse_mcp.__main__ import fetch_sessions
+
+    state.langfuse_client.api.sessions.list = _serve_v1_pages([{"id": f"s_{number}"} for number in range(60)], [])
+
+    pages = [asyncio.run(fetch_sessions(FakeContext(state), age=10, page=page))["metadata"] for page in (1, 2)]
+
+    assert [page.get("next_page") for page in pages] == [2, None]
+
+
+@pytest.mark.parametrize("tool_name", ["fetch_traces", "list_dataset_items"])
+def test_full_json_string_ends_with_a_note_when_more_rows_exist(state, tool_name):
+    """The JSON string has no metadata, so without a note a page looks like the complete list."""
+    from langfuse_mcp import __main__ as server
+
+    api = state.langfuse_client.api
+    api.trace.list = api.dataset_items.list = _serve_v1_pages([{"id": f"row_{number}"} for number in range(3)], [])
+    arguments = {"age": 10} if tool_name == "fetch_traces" else {"dataset_name": "d"}
+
+    def rows(page):
+        tool = getattr(server, tool_name)
+        return json.loads(asyncio.run(tool(FakeContext(state), **arguments, limit=2, page=page, output_mode="full_json_string")))
+
+    assert [row.get("id") for row in rows(1)] == ["row_0", "row_1", None]
+    assert rows(1)[-1]["next_page"] == 2
+    assert rows(2) == [{"id": "row_2"}]
+
+
+def test_fetch_trace_drops_observations_the_server_sent_unasked(state):
+    """Langfuse before 3.166 ignores ``fields`` on GET /traces/{id} and sends every observation."""
+    from langfuse_mcp.__main__ import fetch_trace
+
+    row = {"id": "trace_1", "name": "t", "observations": [{"id": "obs_1", "input": "large"}]}
+    state.langfuse_client.api.trace.get = lambda trace_id, request_options=None: dict(row)
+
+    result = asyncio.run(fetch_trace(FakeContext(state), trace_id="trace_1", include_observations=False))
+
+    assert result["data"]["observations"] == []
+
+
+def test_metadata_filter_searches_every_page_of_the_legacy_route(state):
+    """The v1 routes return unfiltered pages, so matches past the first page must be found and counted as matches."""
+    from langfuse_mcp.__main__ import fetch_traces
+
+    rows = [{"id": f"t_{number}", "metadata": {"rare": number in (5, 205, 215, 270)}} for number in range(281)]
+    state.langfuse_client.api.trace.list = _serve_v1_pages(rows, [])
+
+    pages = [asyncio.run(fetch_traces(FakeContext(state), age=10, metadata={"rare": True}, limit=2, page=page)) for page in (1, 2)]
+
+    assert [[trace["id"] for trace in page["data"]] for page in pages] == [["t_5", "t_205"], ["t_215", "t_270"]]
+    assert [page["metadata"].get("next_page") for page in pages] == [2, None]
+    assert pages[1]["metadata"]["total"] == 4, "total must not be the number of unfiltered rows"
+
+
+def test_metadata_scan_at_its_cap_says_how_to_get_the_matches(state, monkeypatch):
+    """A scan that stops early must not look like a complete answer, and its advice must work."""
+    from langfuse_mcp import __main__ as server
+
+    monkeypatch.setattr(server, "V2_SCAN_MAX_REQUESTS", 2)
+    rows = [{"id": f"t_{number}", "metadata": {"rare": number == 5}} for number in range(281)]
+    state.langfuse_client.api.trace.list = _serve_v1_pages(rows, [])
+
+    with pytest.raises(RuntimeError, match="read 200 rows .* found 1 that match .* limit=1 "):
+        asyncio.run(server.fetch_traces(FakeContext(state), age=10, metadata={"rare": True}))
+    result = asyncio.run(server.fetch_traces(FakeContext(state), age=10, metadata={"rare": True}, limit=1))
+
+    assert [trace["id"] for trace in result["data"]] == ["t_5"]
+
+
+def test_fetch_traces_metadata_filter_compares_json_types(state):
+    """In Python True == 1 and a missing key reads as None, so a filter must look at JSON types and key presence."""
+    from langfuse_mcp.__main__ import fetch_traces
+
+    values = {"int": {"v": 1}, "float": {"v": 1.0}, "bool": {"v": True}, "null": {"v": None}, "nested": {"v": {"a": [1]}}, "none": {}}
+    rows = [{"id": name, "metadata": metadata} for name, metadata in values.items()]
+    state.langfuse_client.api.trace.list = lambda **kwargs: FakePaginatedResponse(data=rows, meta={"totalItems": 6, "totalPages": 1})
+
+    def matches(value):
+        result = asyncio.run(fetch_traces(FakeContext(state), age=10, metadata={"v": value}))
+        return [trace["id"] for trace in result["data"]]
+
+    assert matches(1) == ["int", "float"]
+    assert matches(True) == ["bool"]
+    assert matches(None) == ["null"]
+    assert matches({"a": [True]}) == []
 
 
 def test_find_exceptions_returns_envelope(state):
