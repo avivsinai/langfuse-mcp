@@ -30,7 +30,7 @@ from cachetools import LRUCache
 from langfuse import Langfuse
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import AfterValidator, BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field, ValidationError
 
 from langfuse_mcp import _compat
 
@@ -840,7 +840,9 @@ V2_PAGE_WALK_MAX = 50
 V2_SCAN_MAX_REQUESTS = 50
 V2_MAX_LIMIT = 1000
 SCORES_V3_MAX_LIMIT = 100
-LEGACY_MAX_LIMIT = 100  # The v1 routes reject a larger limit.
+LEGACY_MAX_LIMIT = 100
+# The first server whose traces, observations and sessions have every field the SDK models require (sessions got ``environment``).
+MIN_SERVER_VERSION = "3.35.0"  # The v1 routes reject a larger limit.
 # Session tools list every trace, but read observations only for the newest ones.
 SESSION_OBSERVATION_TRACES = 100
 # Observations are read for this many traces at once; the ids travel in the URL, so the number keeps it short.
@@ -891,7 +893,8 @@ class LegacyRouteUnavailableError(RuntimeError):
         """Name the missing ``client.api`` method."""
         super().__init__(
             f"The installed Langfuse SDK has no api.{path}: Langfuse Python SDK 5 removed the legacy routes "
-            "(Langfuse Cloud removes them on 2026-11-16)"
+            "(Langfuse Cloud removes them on 2026-11-16). For a self-hosted Langfuse 3 server, install langfuse<5: "
+            "uvx --with 'langfuse<5' langfuse-mcp"
         )
         self.path = path
 
@@ -6157,11 +6160,24 @@ scores: id, traceId, userId, sessionId, observationId
 """
 
 
+def _describe_unknown_answer(exc: ValidationError) -> str:
+    """Name the fields the Langfuse server did not send. The error also quotes the values it did send, so its own text is not used."""
+    errors = exc.errors(include_input=False, include_context=False, include_url=False)
+    missing = sorted({str(error["loc"][-1]) for error in errors if error["type"] == "missing" and error["loc"]})
+    reasons = [f"{len(missing)} required fields are missing ({', '.join(missing)})"] if missing else []
+    if other := sum(error["type"] != "missing" for error in errors):
+        reasons.append(f"{other} values have an unexpected type")
+    return (
+        f"The Langfuse server answered in a form that this version does not know: {' and '.join(reasons)}. "
+        f"A self-hosted server must be Langfuse {MIN_SERVER_VERSION} or newer."
+    )
+
+
 def _report_tool_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
     """Re-raise this server's own errors as ``ToolError``, the only type whose text the MCP SDK sends to the client.
 
     The builtin types match exactly because subclasses can carry upstream data: a pydantic
-    ``ValidationError`` is a ``ValueError`` that quotes the response. The text of an SDK
+    ``ValidationError`` is a ``ValueError`` that quotes the response, so only its field names are sent. The text of an SDK
     ``ApiError`` holds the response headers and body, so only its HTTP status is sent.
     """
 
@@ -6172,6 +6188,8 @@ def _report_tool_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
         except Exception as exc:
             if type(exc) in (ValueError, TypeError, LookupError, RuntimeError, ErrorScanLimitError, LegacyRouteUnavailableError):
                 raise ToolError(str(exc)) from exc
+            if isinstance(exc, ValidationError):
+                raise ToolError(_describe_unknown_answer(exc)) from exc
             status = getattr(exc, "status_code", None)
             if status is not None:
                 raise ToolError(f"Langfuse API request failed with HTTP status {status}") from exc

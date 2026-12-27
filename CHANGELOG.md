@@ -7,9 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+- The README names the supported servers: Langfuse Cloud, self-hosted servers with Observations API v2, and self-hosted Langfuse 3.35.0 or newer. Langfuse 2.x and 3.0 to 3.34 are not supported.
 - With `output_mode="full_json_string"`, a paginated list with more rows ends with a note row: `{"_note": "...", "next_page": 2}`. The string has no metadata, so a page looked like the complete list. A complete list and the last page do not change. If you parse this output, remove the row that has `_note`.
 
 ### Fixed
+- When the Langfuse server omits fields that the SDK requires, the tool error names the missing fields and the oldest supported server version. It said only `Error executing tool X`. Values from the server are not in the message.
+- With Langfuse Python SDK 5, the error for a missing legacy route says how to install SDK 4 for a self-hosted Langfuse 3 server.
 - Trace, observation, session, exception and metrics reads work on self-hosted Langfuse 3.143 to 3.158. These servers answer HTTP status 501, not 404, for the v2 routes, so every read failed instead of using the v1 routes.
 - On servers without Observations API v2, `fetch_traces` and `fetch_sessions` accept `limit` over 100. They failed with HTTP status 400, because the v1 routes serve at most 100 rows. `fetch_traces`, `fetch_sessions`, `fetch_observations` and the route-decision tools now read more server pages and return as many rows as you asked for. `fetch_observations` returned 100.
 - On these servers, `fetch_sessions` returns `metadata.next_page`. It returned the newest page and only `total` showed that more sessions exist.

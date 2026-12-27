@@ -75,6 +75,15 @@ Requires [uv](https://docs.astral.sh/uv/getting-started/installation/) (for `uvx
 
 Get credentials from [Langfuse Cloud](https://cloud.langfuse.com) → Settings → API Keys. If self-hosted, use your instance URL for `LANGFUSE_HOST`.
 
+Supported servers:
+
+| Server | What to install |
+|--------|-----------------|
+| Langfuse Cloud, and self-hosted servers with Observations API v2 | `uvx langfuse-mcp` |
+| Self-hosted Langfuse 3.35.0 or newer 3.x | `uvx --with 'langfuse<5' langfuse-mcp`. Langfuse Python SDK 5 cannot read traces, sessions and observations from these servers. |
+
+Langfuse 2.x and 3.0 to 3.34 are not supported: they do not send all the fields that the Langfuse SDK requires. Langfuse 3.143 to 3.158 works, but each read is about 3 seconds slower, because the SDK repeats the request for Observations API v2 before `langfuse-mcp` uses the v1 routes. On Langfuse 3.133 to 3.142, reads can fail with an HTTP 500 error; use a newer version.
+
 ```bash
 # Claude Code (project-scoped, shared via .mcp.json)
 claude mcp add \
