@@ -1180,6 +1180,29 @@ def _observations_omitted_metadata(traces: list[Any]) -> dict[str, Any]:
     }
 
 
+def _legacy_page(list_method: Callable[..., Any], *, limit: int, page: int, **params: Any) -> tuple[list[Any], dict[str, Any]]:
+    """Return one page of a v1 listing, from several server pages when ``limit`` is over the v1 maximum.
+
+    ``next_page`` counts pages of ``limit`` rows, whatever the size of the server pages.
+    """
+    params = {key: value for key, value in params.items() if value is not None}
+    size, first, skip = limit, page, 0
+    if limit > LEGACY_MAX_LIMIT:
+        size = LEGACY_MAX_LIMIT
+        first, skip = (page - 1) * limit // size + 1, (page - 1) * limit % size
+    end = skip + limit
+    rows: dict[Any, Any] = {}
+    for number in range(first, first + V2_SCAN_MAX_REQUESTS):
+        items, pagination = _extract_items_from_response(list_method(**params, limit=size, page=number))
+        for item in map(_sdk_object_to_python, items):
+            rows.setdefault(item.get("id"), item)  # A new row shifts the pages and repeats a row.
+        more = _error_scan_next("page", pagination, number) is not None
+        if not more or len(rows) >= end:
+            next_page = page + 1 if more or len(rows) > end else None
+            return list(rows.values())[skip:end], {"next_page": next_page, "total": pagination.get("total")}
+    raise RuntimeError(f"{ERR_V2_SCAN_LIMIT}: limit {limit} needs more than {V2_SCAN_MAX_REQUESTS} requests. Lower limit and retry.")
+
+
 def _list_traces(
     langfuse_client: Any,
     *,
@@ -1221,8 +1244,6 @@ def _list_traces(
         raise RuntimeError("Unsupported Langfuse client: no trace listing method available")
 
     list_kwargs: dict[str, Any] = {
-        "limit": limit or None,
-        "page": page or None,
         "user_id": user_id,
         "name": name,
         "session_id": session_id,
@@ -1258,8 +1279,7 @@ def _list_traces(
         if include_observations:
             _observation_traces(items)
     else:
-        items, pagination = _extract_items_from_response(list_method(**list_kwargs))
-        pagination = {**pagination, "next_page": _error_scan_next("page", pagination, page or 1)}
+        items, pagination = _legacy_page(list_method, limit=limit or 50, page=page or 1, **list_kwargs)
 
     if metadata:
         items = [item for item in items if _metadata_matches(item, metadata)]
@@ -1366,10 +1386,12 @@ def _list_observations(
 
     list_kwargs = {k: v for k, v in list_kwargs.items() if v is not None}
 
-    response = method(**list_kwargs)
-    items, pagination = _extract_items_from_response(response)
-    if mode == "page":
-        pagination = {**pagination, "next_page": _error_scan_next(mode, pagination, page or 1)}
+    if mode == "page" and limit is not None:
+        items, pagination = _legacy_page(method, **{**list_kwargs, "limit": limit or 50, "page": page or 1})
+    else:
+        items, pagination = _extract_items_from_response(method(**list_kwargs))
+        if mode == "page":
+            pagination = {**pagination, "next_page": _error_scan_next(mode, pagination, page or 1)}
 
     if metadata:
         items = [item for item in items if _metadata_matches(item, metadata)]
@@ -1912,15 +1934,8 @@ def _list_sessions(
     if not hasattr(langfuse_client, "api") or not hasattr(langfuse_client.api, "sessions"):
         raise RuntimeError("Unsupported Langfuse client: no session listing method available")
 
-    list_kwargs: dict[str, Any] = {
-        "limit": limit or None,
-        "page": page or None,
-        "from_timestamp": from_timestamp,
-    }
-    list_kwargs = {k: v for k, v in list_kwargs.items() if v is not None}
-
-    response = _legacy_route(langfuse_client, "sessions.list")(**list_kwargs)
-    return _extract_items_from_response(response)
+    list_method = _legacy_route(langfuse_client, "sessions.list")
+    return _legacy_page(list_method, limit=limit or 50, page=page or 1, from_timestamp=from_timestamp)
 
 
 def truncate_large_strings(

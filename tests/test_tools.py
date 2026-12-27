@@ -545,19 +545,14 @@ def test_summarize_route_decisions_default_limit_fits_the_legacy_route(state):
 
     client = state.langfuse_client
     _seed_route_decision_observations(client)
+    decision = client._store.observations["route_ok"].__dict__
     limits = []
-
-    def get_many(*, page=None, limit=None, **kwargs):
-        limits.append(limit)
-        return FakePaginatedResponse(data=[client._store.observations["route_ok"].__dict__] * 100, meta={"page": page, "total_pages": 2})
-
-    client.api.legacy.observations_v1.get_many = get_many
+    client.api.legacy.observations_v1.get_many = _serve_v1_pages([{**decision, "id": f"route_{number}"} for number in range(150)], limits)
 
     result = asyncio.run(summarize_route_decisions(FakeContext(state), age=10))
 
-    assert limits == [100], "the v1 route rejects a limit over 100"
-    assert result["data"]["total_decisions"] == 100
-    assert result["metadata"]["next_page"] == 2
+    assert limits == [100, 100], "the v1 route rejects a limit over 100"
+    assert result["data"]["total_decisions"] == 150
 
 
 def test_get_route_decision_returns_metadata_decision(observation_state):
@@ -866,6 +861,46 @@ def test_fetch_traces_full_json_string(state):
     assert isinstance(result, str)
     loaded = json.loads(result)
     assert isinstance(loaded, list)
+
+
+def _serve_v1_pages(rows, requests):
+    """Return a v1 list method with the pages and the ``meta`` of Langfuse 3; it records the limit of each request."""
+
+    def list_rows(*, page=1, limit=50, **kwargs):
+        requests.append(limit)
+        start = (page - 1) * limit
+        meta = {"page": page, "limit": limit, "totalItems": len(rows), "totalPages": -(-len(rows) // limit)}
+        return FakePaginatedResponse(data=rows[start : start + limit], meta=meta)
+
+    return list_rows
+
+
+@pytest.mark.parametrize("tool_name", ["fetch_traces", "fetch_sessions", "fetch_observations"])
+def test_limit_over_the_v1_maximum_reads_more_server_pages(state, tool_name):
+    """The v1 routes answer HTTP 400 to a limit over 100, and next_page must count pages of the caller's size."""
+    from langfuse_mcp import __main__ as server
+
+    rows, requests = [{"id": f"row_{number}"} for number in range(280)], []
+    api = state.langfuse_client.api
+    api.trace.list = api.sessions.list = api.legacy.observations_v1.get_many = _serve_v1_pages(rows, requests)
+
+    pages = [asyncio.run(getattr(server, tool_name)(FakeContext(state), age=10, limit=150, page=page)) for page in (1, 2)]
+
+    assert max(requests) <= 100, "the v1 API rejects limit > 100"
+    assert [page["metadata"]["item_count"] for page in pages] == [150, 130]
+    assert [page["metadata"].get("next_page") for page in pages] == [2, None]
+    assert pages[1]["data"][0]["id"] == "row_150"
+
+
+def test_fetch_sessions_reports_the_next_page_on_the_legacy_route(state):
+    """The v1 session listing names only totals, so the tool computes next_page."""
+    from langfuse_mcp.__main__ import fetch_sessions
+
+    state.langfuse_client.api.sessions.list = _serve_v1_pages([{"id": f"s_{number}"} for number in range(60)], [])
+
+    pages = [asyncio.run(fetch_sessions(FakeContext(state), age=10, page=page))["metadata"] for page in (1, 2)]
+
+    assert [page.get("next_page") for page in pages] == [2, None]
 
 
 def test_fetch_traces_metadata_filter_compares_json_types(state):
