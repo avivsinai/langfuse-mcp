@@ -815,11 +815,22 @@ def _extract_items_from_response(response: Any) -> tuple[list[Any], dict[str, An
     return [response], {}
 
 
+def _json_equal(left: Any, right: Any) -> bool:
+    """Compare two JSON values by JSON type: ``True`` is not ``1`` (Python says it is), while ``1`` equals ``1.0``."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_json_equal(value, right[key]) for key, value in left.items())
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(map(_json_equal, left, right))
+    return left == right
+
+
 def _metadata_matches(item: Any, metadata_filter: dict[str, Any]) -> bool:
-    """Determine whether the provided item matches the requested metadata filter."""
+    """Return True when the item has every key of the filter with an equal JSON value; a null value needs the key too."""
     item_dict = _sdk_object_to_python(item)
     metadata = item_dict.get("metadata") or {}
-    return all(metadata.get(key) == value for key, value in metadata_filter.items())
+    return all(key in metadata and _json_equal(metadata[key], value) for key, value in metadata_filter.items())
 
 
 # Observations API v2 (GET /api/public/v2/observations) replaces the trace, session and v1

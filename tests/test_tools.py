@@ -868,6 +868,24 @@ def test_fetch_traces_full_json_string(state):
     assert isinstance(loaded, list)
 
 
+def test_fetch_traces_metadata_filter_compares_json_types(state):
+    """In Python True == 1 and a missing key reads as None, so a filter must look at JSON types and key presence."""
+    from langfuse_mcp.__main__ import fetch_traces
+
+    values = {"int": {"v": 1}, "float": {"v": 1.0}, "bool": {"v": True}, "null": {"v": None}, "nested": {"v": {"a": [1]}}, "none": {}}
+    rows = [{"id": name, "metadata": metadata} for name, metadata in values.items()]
+    state.langfuse_client.api.trace.list = lambda **kwargs: FakePaginatedResponse(data=rows, meta={"totalItems": 6, "totalPages": 1})
+
+    def matches(value):
+        result = asyncio.run(fetch_traces(FakeContext(state), age=10, metadata={"v": value}))
+        return [trace["id"] for trace in result["data"]]
+
+    assert matches(1) == ["int", "float"]
+    assert matches(True) == ["bool"]
+    assert matches(None) == ["null"]
+    assert matches({"a": [True]}) == []
+
+
 def test_find_exceptions_returns_envelope(state):
     """find_exceptions should return the standard response envelope."""
     from langfuse_mcp.__main__ import find_exceptions
