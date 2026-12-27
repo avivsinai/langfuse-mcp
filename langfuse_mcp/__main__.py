@@ -840,9 +840,9 @@ V2_PAGE_WALK_MAX = 50
 V2_SCAN_MAX_REQUESTS = 50
 V2_MAX_LIMIT = 1000
 SCORES_V3_MAX_LIMIT = 100
-LEGACY_MAX_LIMIT = 100
+LEGACY_MAX_LIMIT = 100  # The v1 routes reject a larger limit.
 # The first server whose traces, observations and sessions have every field the SDK models require (sessions got ``environment``).
-MIN_SERVER_VERSION = "3.35.0"  # The v1 routes reject a larger limit.
+MIN_SERVER_VERSION = "3.35.0"
 # Session tools list every trace, but read observations only for the newest ones.
 SESSION_OBSERVATION_TRACES = 100
 # Observations are read for this many traces at once; the ids travel in the URL, so the number keeps it short.
