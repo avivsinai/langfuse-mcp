@@ -688,10 +688,10 @@ def test_session_metadata_counts_the_traces_without_observations(v4_state, monke
         assert "fetch_trace" in note
 
 
-@pytest.mark.parametrize("status_code", [404, 405])
+@pytest.mark.parametrize("status_code", [404, 405, 501])
 def test_servers_without_v2_fall_back_to_the_legacy_routes(v4_state, monkeypatch, status_code):
-    """A self-hosted Langfuse v3 answers 404/405 on /v2/observations; every read falls back."""
-    from langfuse_mcp.__main__ import fetch_observation, fetch_sessions, fetch_trace
+    """A self-hosted Langfuse v3 answers 404, or 501 from 3.143 to 3.158, on /v2/observations; every read falls back."""
+    from langfuse_mcp.__main__ import fetch_observation, fetch_sessions, fetch_trace, find_exceptions
 
     client = v4_state.langfuse_client
 
@@ -705,6 +705,7 @@ def test_servers_without_v2_fall_back_to_the_legacy_routes(v4_state, monkeypatch
     asyncio.run(fetch_trace(FakeContext(v4_state), trace_id="trace_1", include_observations=False, output_mode="compact"))
     asyncio.run(fetch_sessions(FakeContext(v4_state), age=60, page=1, limit=5, output_mode="compact"))
     asyncio.run(fetch_observation(FakeContext(v4_state), observation_id="obs_1", output_mode="compact"))
+    asyncio.run(find_exceptions(FakeContext(v4_state), age=60))
 
     assert client.api.trace.last_list_kwargs is not None
     assert client.api.trace.last_get_kwargs is not None
@@ -713,7 +714,7 @@ def test_servers_without_v2_fall_back_to_the_legacy_routes(v4_state, monkeypatch
 
 
 def test_other_v2_errors_propagate_without_a_fallback(v4_state, monkeypatch):
-    """Only 404/405 means 'v2 not served'; any other error propagates."""
+    """Only 404, 405 and 501 mean 'v2 not served'; any other error propagates."""
     client = v4_state.langfuse_client
 
     def server_error(self: Any, *, cursor=None, filter=None, **kwargs: Any) -> Any:

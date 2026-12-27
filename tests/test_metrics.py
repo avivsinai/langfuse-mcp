@@ -327,7 +327,7 @@ def test_query_metrics_uses_sdk5_v2_without_legacy_namespace(tmp_path, caplog):
     assert not any(record.levelno >= logging.WARNING or "v2 metrics unavailable" in record.message for record in caplog.records)
 
 
-@pytest.mark.parametrize("v2_status", [None, 404])
+@pytest.mark.parametrize("v2_status", [None, 404, 501])
 def test_query_metrics_legacy_only_logs_fallback_once(tmp_path, monkeypatch, caplog, v2_status):
     """Use an exposed legacy-only route and report the fallback once per process."""
     import logging

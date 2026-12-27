@@ -868,6 +868,14 @@ def _route_missing(exc: Exception) -> bool:
     return getattr(exc, "status_code", None) in (404, 405)
 
 
+def _v2_not_served(exc: Exception) -> bool:
+    """Return True when the server does not serve Observations or Metrics API v2.
+
+    Self-hosted Langfuse 3.143 to 3.158 answers 501 on these routes. Every other version without them answers 404.
+    """
+    return _route_missing(exc) or getattr(exc, "status_code", None) == 501
+
+
 class LegacyRouteUnavailableError(RuntimeError):
     """The installed Langfuse SDK has no client method for a legacy route.
 
@@ -1256,7 +1264,7 @@ def _list_traces(
                 metadata=metadata,
             )
         except Exception as exc:
-            if not _route_missing(exc):
+            if not _v2_not_served(exc):
                 raise
             logger.info(f"Observations API v2 not served (HTTP {getattr(exc, 'status_code', None)}); listing traces via GET /traces")
 
@@ -1364,7 +1372,7 @@ def _list_observations(
             else:
                 rows, next_cursor = _v2_page(v2_method, page=page or 1, limit=limit or 50, **query)
         except Exception as exc:
-            if not _route_missing(exc):
+            if not _v2_not_served(exc):
                 raise
             logger.info(f"Observations API v2 not served (HTTP {getattr(exc, 'status_code', None)}); listing via the v1 route")
         else:
@@ -1437,7 +1445,7 @@ def _get_observation(langfuse_client: Any, observation_id: str) -> Any:
                 filters=[{"type": "string", "column": "id", "operator": "=", "value": observation_id}],
             )
         except Exception as exc:
-            if not _route_missing(exc):
+            if not _v2_not_served(exc):
                 raise
             logger.info(
                 f"Observations API v2 not served (HTTP {getattr(exc, 'status_code', None)}); fetching the observation via the v1 route"
@@ -1467,7 +1475,7 @@ def _error_scan_list_method(langfuse_client: Any) -> tuple[Callable[..., Any], s
     """Select the listing callable for the internal error scan.
 
     Prefers the cursor-based V2 endpoint; falls back to the page-based V1 route only when no
-    cursor capability exists (or the endpoint answers 404/405). Auth errors, timeouts, and other
+    cursor capability exists (or the server does not serve the endpoint). Auth errors, timeouts, and other
     failures propagate — never silently truncated.
     """
     cursor_method = _compat.get_sdk_method(langfuse_client, "observations.get_many")
@@ -1573,8 +1581,7 @@ def _scan_error_observations(
                 cursor_or_page=cursor_or_page,
             )
         except Exception as exc:
-            status = getattr(exc, "status_code", None)
-            if mode == "cursor" and status in (404, 405):
+            if mode == "cursor" and _v2_not_served(exc):
                 # Switch only to a CONFIRMED (signature-verified) page-mode route. If none
                 # exists, propagate the original error. No repeated cursor fallback.
                 fallback = _compat.get_observations_list_method(langfuse_client)
@@ -1862,7 +1869,7 @@ def _get_trace(langfuse_client: Any, trace_id: str, include_observations: bool) 
         try:
             return _get_trace_v2(langfuse_client, v2_method, trace_id, include_observations)
         except Exception as exc:
-            if not _route_missing(exc):
+            if not _v2_not_served(exc):
                 raise
             logger.info(
                 f"Observations API v2 not served (HTTP {getattr(exc, 'status_code', None)}); fetching the trace via GET /traces/{{id}}"
@@ -1948,7 +1955,7 @@ def _list_sessions(
         try:
             return _list_sessions_v2(v2_method, limit=limit or 50, page=page or 1, from_timestamp=from_timestamp)
         except Exception as exc:
-            if not _route_missing(exc):
+            if not _v2_not_served(exc):
                 raise
             logger.info(f"Observations API v2 not served (HTTP {getattr(exc, 'status_code', None)}); listing sessions via GET /sessions")
 
@@ -6036,18 +6043,18 @@ def query_metrics(
     try:
         raw = method(query=query_json)
     except Exception as exc:
-        status = getattr(exc, "status_code", None)
-        # v2 metrics is Cloud-only and 404s on self-hosted. The legacy endpoint supports the
+        not_served = _v2_not_served(exc)
+        # v2 metrics is Cloud-only; self-hosted answers 404 or 501. The legacy endpoint supports the
         # same three views (traces excluded — but `view` is already restricted to the v2 set),
-        # so retry legacy on a v2 404 when it is available rather than failing closed.
+        # so retry legacy when it is available rather than failing closed.
         legacy_method = _compat.get_legacy_metrics_method(client) if endpoint_mode == "v2" else None
-        if status == 404 and legacy_method is not None:
+        if not_served and legacy_method is not None:
             _log_metrics_fallback_once()
             raw = legacy_method(query=query_json)
             endpoint_mode = "legacy"
-        elif status == 404:
+        elif not_served:
             raise RuntimeError(
-                "The Langfuse metrics endpoint returned 404. The v2 metrics API is Langfuse Cloud-only "
+                f"The Langfuse metrics endpoint returned {getattr(exc, 'status_code', None)}. The v2 metrics API is Langfuse Cloud-only "
                 "and no legacy metrics endpoint is available on this SDK/instance."
             ) from exc
         else:
