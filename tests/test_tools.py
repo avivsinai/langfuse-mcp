@@ -906,6 +906,24 @@ def test_fetch_sessions_reports_the_next_page_on_the_legacy_route(state):
     assert [page.get("next_page") for page in pages] == [2, None]
 
 
+@pytest.mark.parametrize("tool_name", ["fetch_traces", "list_dataset_items"])
+def test_full_json_string_ends_with_a_note_when_more_rows_exist(state, tool_name):
+    """The JSON string has no metadata, so without a note a page looks like the complete list."""
+    from langfuse_mcp import __main__ as server
+
+    api = state.langfuse_client.api
+    api.trace.list = api.dataset_items.list = _serve_v1_pages([{"id": f"row_{number}"} for number in range(3)], [])
+    arguments = {"age": 10} if tool_name == "fetch_traces" else {"dataset_name": "d"}
+
+    def rows(page):
+        tool = getattr(server, tool_name)
+        return json.loads(asyncio.run(tool(FakeContext(state), **arguments, limit=2, page=page, output_mode="full_json_string")))
+
+    assert [row.get("id") for row in rows(1)] == ["row_0", "row_1", None]
+    assert rows(1)[-1]["next_page"] == 2
+    assert rows(2) == [{"id": "row_2"}]
+
+
 def test_metadata_filter_searches_every_page_of_the_legacy_route(state):
     """The v1 routes return unfiltered pages, so matches past the first page must be found and counted as matches."""
     from langfuse_mcp.__main__ import fetch_traces

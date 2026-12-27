@@ -726,7 +726,7 @@ In `compact` mode, `metadata.truncated` appears when the output shortened or omi
 
 ### For `full_json_string` mode:
 
-Returns a **string** containing serialized JSON (not an object). Parse it if you need structured access. It has no `metadata`, so no `next_page`: when a listing returns `limit` items, request the next `page` to check for more.
+Returns a **string** containing serialized JSON (not an object). Parse it if you need structured access. It has no `metadata`. When more rows exist, the list of a paginated tool ends with one note row, `{"_note": "...", "next_page": 2}`. It is not a trace, observation or other item: remove it before you count or save rows. A list without the note row is the last page.
 
 ---
 

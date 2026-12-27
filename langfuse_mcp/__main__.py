@@ -2240,6 +2240,7 @@ def process_data_with_mode(
     output_mode: OUTPUT_MODE_LITERAL | OutputMode,
     base_filename_prefix: str,
     state: "MCPState",
+    pagination: dict[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any] | None]:
     """Process data according to the specified output mode.
 
@@ -2248,6 +2249,7 @@ def process_data_with_mode(
         output_mode: The output mode to use
         base_filename_prefix: Prefix for filename when using full_json_file mode
         state: MCPState with configuration
+        pagination: Pagination of a listing. A JSON string has no metadata, so a list with a next page ends with a note row
 
     Returns:
         Tuple of (processed data, optional metadata additions)
@@ -2264,6 +2266,10 @@ def process_data_with_mode(
         }
 
     if mode == OutputMode.FULL_JSON_STRING:
+        next_page = (pagination or {}).get("next_page")
+        if next_page is not None:
+            note = f"This is not a row. More rows exist: request page={next_page} with the same limit."
+            data = [*data, {"_note": note, "next_page": next_page}]
         return serialize_full_json_string(data), None
 
     if mode == OutputMode.FULL_JSON_FILE:
@@ -2572,7 +2578,7 @@ def fetch_traces(
         # Process based on output mode
         mode = _ensure_output_mode(output_mode)
         base_filename_prefix = "traces"
-        processed_data, file_meta = process_data_with_mode(raw_traces, mode, base_filename_prefix, state)
+        processed_data, file_meta = process_data_with_mode(raw_traces, mode, base_filename_prefix, state, pagination)
 
         logger.info(f"Found {len(raw_traces)} traces, returning with output_mode={mode}, include_observations={include_observations}")
 
@@ -2773,7 +2779,7 @@ def fetch_observations(
         # Process based on output mode
         mode = _ensure_output_mode(output_mode)
         base_filename_prefix = f"observations_{type or 'all'}"
-        processed_data, file_meta = process_data_with_mode(raw_observations, mode, base_filename_prefix, state)
+        processed_data, file_meta = process_data_with_mode(raw_observations, mode, base_filename_prefix, state, pagination)
 
         logger.info(f"Found {len(raw_observations)} observations, returning with output_mode={mode}")
 
@@ -2950,7 +2956,7 @@ def find_route_decisions(
         )
 
         mode = _ensure_output_mode(output_mode)
-        processed_data, file_meta = process_data_with_mode(decisions, mode, "route_decisions", state)
+        processed_data, file_meta = process_data_with_mode(decisions, mode, "route_decisions", state, pagination)
         logger.info(f"Found {len(decisions)} route decisions, returning with output_mode={mode}")
 
         if mode == OutputMode.FULL_JSON_STRING:
@@ -3204,7 +3210,7 @@ def find_low_confidence_route_decisions(
                 filtered_decisions.append(decision)
 
         mode = _ensure_output_mode(output_mode)
-        processed_data, file_meta = process_data_with_mode(filtered_decisions, mode, "low_confidence_route_decisions", state)
+        processed_data, file_meta = process_data_with_mode(filtered_decisions, mode, "low_confidence_route_decisions", state, pagination)
         if mode == OutputMode.FULL_JSON_STRING:
             return processed_data
 
@@ -3285,7 +3291,7 @@ def fetch_sessions(
         # Process based on output mode
         base_filename_prefix = "sessions"
         mode = _ensure_output_mode(output_mode)
-        sessions_payload, file_meta = process_data_with_mode(raw_sessions, mode, base_filename_prefix, state)
+        sessions_payload, file_meta = process_data_with_mode(raw_sessions, mode, base_filename_prefix, state, pagination)
 
         logger.info(f"Found {len(raw_sessions)} sessions, returning with output_mode={mode}")
 
@@ -4579,10 +4585,11 @@ def list_dataset_items(
         response = _resolve_client(state, ctx).api.dataset_items.list(**api_kwargs)
 
         items, pagination = _extract_items_from_response(response)
+        pagination["next_page"] = _error_scan_next("page", pagination, page)
         raw_items = [_sdk_object_to_python(item) for item in items]
 
         mode = _ensure_output_mode(output_mode)
-        processed_items, file_meta = process_data_with_mode(raw_items, mode, f"dataset_items_{dataset_name}", state)
+        processed_items, file_meta = process_data_with_mode(raw_items, mode, f"dataset_items_{dataset_name}", state, pagination)
 
         logger.info(f"Listed {len(raw_items)} items from dataset '{dataset_name}' (page={page}, limit={limit})")
 
@@ -4597,6 +4604,8 @@ def list_dataset_items(
             "total": pagination.get("total"),
             "output_mode": mode.value,
         }
+        if pagination["next_page"] is not None:
+            metadata_block["next_page"] = pagination["next_page"]
         if file_meta:
             metadata_block.update(file_meta)
 
@@ -5117,10 +5126,13 @@ def list_dataset_run_items(
             except Exception as exc:
                 _legacy_experiment_read_error(exc, has_probe=methods is not None)
             items, pagination = _extract_items_from_response(response)
+            pagination["next_page"] = _error_scan_next("page", pagination, page)
             raw_items = [_sdk_object_to_python(item) for item in items]
 
         mode = _ensure_output_mode(output_mode)
-        processed_items, file_meta = process_data_with_mode(raw_items, mode, f"dataset_run_items_{dataset_id}_{run_name}", state)
+        processed_items, file_meta = process_data_with_mode(
+            raw_items, mode, f"dataset_run_items_{dataset_id}_{run_name}", state, pagination
+        )
 
         logger.info(f"Listed {len(raw_items)} dataset run items for dataset '{dataset_id}' run '{run_name}'")
 

@@ -6,11 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+- With `output_mode="full_json_string"`, a paginated list with more rows ends with a note row: `{"_note": "...", "next_page": 2}`. The string has no metadata, so a page looked like the complete list. A complete list and the last page do not change. If you parse this output, remove the row that has `_note`.
+
 ### Fixed
 - On servers without Observations API v2, `fetch_traces` and `fetch_sessions` accept `limit` over 100. They failed with HTTP status 400, because the v1 routes serve at most 100 rows. `fetch_traces`, `fetch_sessions`, `fetch_observations` and the route-decision tools now read more server pages and return as many rows as you asked for. `fetch_observations` returned 100.
 - On these servers, `fetch_sessions` returns `metadata.next_page`. It returned the newest page and only `total` showed that more sessions exist.
 - On these servers, `fetch_traces(metadata=...)` and the route-decision tools search all pages for matches, and `page`, `limit`, `next_page` and `total` count matches. They filtered one page after the fetch, so an answer could have 0 rows although matches exist, with the number of unfiltered rows in `total`. A search reads the newest 5,000 rows; if it needs more, it fails with `ERR_LANGFUSE_V2_SCAN_LIMIT` and says how to get the matches it found.
 - `summarize_route_decisions` counts all decisions. It counted one page of 200 and named the result `total_decisions`. If you pass `limit` and more decisions exist, the count has the new name `page_decisions`.
+- `list_dataset_items`, and `list_dataset_run_items` on servers without the Experiments API, return `metadata.next_page`. Only `total` showed that more items exist.
 - `fetch_traces(metadata=...)` compares JSON types. `{"num": 1}` also returned traces with `true`, `{"flag": true}` also returned `1`, and `{"key": null}` returned every trace without the key. `1` and `1.0` stay equal. On Observations API v2 this applies to null and nested values; the server compares the others.
 
 ## [0.15.0] - 2026-12-26
