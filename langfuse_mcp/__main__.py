@@ -1180,14 +1180,21 @@ def _observations_omitted_metadata(traces: list[Any]) -> dict[str, Any]:
     }
 
 
-def _legacy_page(list_method: Callable[..., Any], *, limit: int, page: int, **params: Any) -> tuple[list[Any], dict[str, Any]]:
-    """Return one page of a v1 listing, from several server pages when ``limit`` is over the v1 maximum.
+def _legacy_page(
+    list_method: Callable[..., Any], *, limit: int, page: int, metadata: dict[str, Any] | None = None, **params: Any
+) -> tuple[list[Any], dict[str, Any]]:
+    """Return one page of a v1 listing, from several server pages when one does not hold ``limit`` rows.
 
-    ``next_page`` counts pages of ``limit`` rows, whatever the size of the server pages.
+    ``next_page`` counts pages of ``limit`` rows, whatever the size of the server pages. The v1 routes
+    of older servers cannot filter metadata, so with ``metadata`` the scan starts at the newest row and
+    ``page`` and ``limit`` count matches, as on v2. It raises at the request cap instead of returning
+    an incomplete page.
     """
     params = {key: value for key, value in params.items() if value is not None}
     size, first, skip = limit, page, 0
-    if limit > LEGACY_MAX_LIMIT:
+    if metadata:
+        size, first, skip = LEGACY_MAX_LIMIT, 1, (page - 1) * limit
+    elif limit > LEGACY_MAX_LIMIT:
         size = LEGACY_MAX_LIMIT
         first, skip = (page - 1) * limit // size + 1, (page - 1) * limit % size
     end = skip + limit
@@ -1195,12 +1202,25 @@ def _legacy_page(list_method: Callable[..., Any], *, limit: int, page: int, **pa
     for number in range(first, first + V2_SCAN_MAX_REQUESTS):
         items, pagination = _extract_items_from_response(list_method(**params, limit=size, page=number))
         for item in map(_sdk_object_to_python, items):
-            rows.setdefault(item.get("id"), item)  # A new row shifts the pages and repeats a row.
+            if not metadata or _metadata_matches(item, metadata):
+                rows.setdefault(item.get("id"), item)  # A new row shifts the pages and repeats a row.
         more = _error_scan_next("page", pagination, number) is not None
-        if not more or len(rows) >= end:
-            next_page = page + 1 if more or len(rows) > end else None
-            return list(rows.values())[skip:end], {"next_page": next_page, "total": pagination.get("total")}
-    raise RuntimeError(f"{ERR_V2_SCAN_LIMIT}: limit {limit} needs more than {V2_SCAN_MAX_REQUESTS} requests. Lower limit and retry.")
+        # Only one match past the page proves that a next page of matches exists.
+        if not more or len(rows) >= end + bool(metadata):
+            break
+    else:
+        if len(rows) < end:
+            found = f" from the newest and found {len(rows)} that match the metadata filter" if metadata else ""
+            retry = (
+                f"Retry with page=1 and limit={len(rows)} to get these matches, or lower age" if metadata and rows else "Lower age or limit"
+            )
+            raise RuntimeError(f"{ERR_V2_SCAN_LIMIT}: read {V2_SCAN_MAX_REQUESTS * size} rows{found}, but more rows remain. {retry}.")
+    found_rows = list(rows.values())[skip:end]
+    result: dict[str, Any] = {"next_page": page + 1 if more or len(rows) > end else None, "total": pagination.get("total")}
+    if metadata:
+        # The server's total counts every row, so it is replaced by the number of matches when the scan saw all rows.
+        result.update(total=None if more else len(rows), filtered_count=len(found_rows))
+    return found_rows, result
 
 
 def _list_traces(
@@ -1279,7 +1299,7 @@ def _list_traces(
         if include_observations:
             _observation_traces(items)
     else:
-        items, pagination = _legacy_page(list_method, limit=limit or 50, page=page or 1, **list_kwargs)
+        return _legacy_page(list_method, limit=limit or 50, page=page or 1, metadata=metadata, **list_kwargs)
 
     if metadata:
         items = [item for item in items if _metadata_matches(item, metadata)]
@@ -1387,11 +1407,11 @@ def _list_observations(
     list_kwargs = {k: v for k, v in list_kwargs.items() if v is not None}
 
     if mode == "page" and limit is not None:
-        items, pagination = _legacy_page(method, **{**list_kwargs, "limit": limit or 50, "page": page or 1})
-    else:
-        items, pagination = _extract_items_from_response(method(**list_kwargs))
-        if mode == "page":
-            pagination = {**pagination, "next_page": _error_scan_next(mode, pagination, page or 1)}
+        return _legacy_page(method, **{**list_kwargs, "limit": limit or 50, "page": page or 1, "metadata": metadata})
+
+    items, pagination = _extract_items_from_response(method(**list_kwargs))
+    if mode == "page":
+        pagination = {**pagination, "next_page": _error_scan_next(mode, pagination, page or 1)}
 
     if metadata:
         items = [item for item in items if _metadata_matches(item, metadata)]

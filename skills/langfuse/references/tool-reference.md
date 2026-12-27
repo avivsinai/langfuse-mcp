@@ -42,7 +42,7 @@ Filter behavior depends on the Langfuse API:
 |--------|---------------|
 | `name` | Passed to Langfuse API (behavior varies by endpoint) |
 | `tags` | Comma-separated, passed to Langfuse API |
-| `metadata` | Exact key/value match, top-level keys only |
+| `metadata` | Top-level keys only. Exact JSON value: `1` does not match `true` or `"1"`, and `null` needs the key |
 | `user_id`, `session_id`, `trace_id` | Exact match |
 
 **Note:** `list_prompts` uses exact name matching. Other tools pass filters to the Langfuse API.
@@ -59,7 +59,12 @@ Some tools support pagination via `page` and `limit` parameters. Check individua
 
 Other tools do not accept `page` and `limit`.
 
-On a server without Observations API v2, `fetch_observations` and the routing tools return at most 100 rows per page, also when `limit` is higher.
+Use `metadata.next_page` to continue. Keep `limit` the same from page to page.
+
+On a server without Observations API v2:
+
+- A metadata filter (`fetch_traces` and the routing tools) searches the newest 5,000 rows. If it needs more, it fails with `ERR_LANGFUSE_V2_SCAN_LIMIT` and says how to get the matches it found.
+- Langfuse 3 returns metadata text that is valid JSON as its JSON value. Text `"1"` comes back as `1` and text `"true"` as `true`, so filter for those values.
 
 **Tip:** For large results, use `output_mode="full_json_file"` to avoid context overflow.
 

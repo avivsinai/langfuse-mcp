@@ -903,6 +903,35 @@ def test_fetch_sessions_reports_the_next_page_on_the_legacy_route(state):
     assert [page.get("next_page") for page in pages] == [2, None]
 
 
+def test_metadata_filter_searches_every_page_of_the_legacy_route(state):
+    """The v1 routes return unfiltered pages, so matches past the first page must be found and counted as matches."""
+    from langfuse_mcp.__main__ import fetch_traces
+
+    rows = [{"id": f"t_{number}", "metadata": {"rare": number in (5, 205, 215, 270)}} for number in range(281)]
+    state.langfuse_client.api.trace.list = _serve_v1_pages(rows, [])
+
+    pages = [asyncio.run(fetch_traces(FakeContext(state), age=10, metadata={"rare": True}, limit=2, page=page)) for page in (1, 2)]
+
+    assert [[trace["id"] for trace in page["data"]] for page in pages] == [["t_5", "t_205"], ["t_215", "t_270"]]
+    assert [page["metadata"].get("next_page") for page in pages] == [2, None]
+    assert pages[1]["metadata"]["total"] == 4, "total must not be the number of unfiltered rows"
+
+
+def test_metadata_scan_at_its_cap_says_how_to_get_the_matches(state, monkeypatch):
+    """A scan that stops early must not look like a complete answer, and its advice must work."""
+    from langfuse_mcp import __main__ as server
+
+    monkeypatch.setattr(server, "V2_SCAN_MAX_REQUESTS", 2)
+    rows = [{"id": f"t_{number}", "metadata": {"rare": number == 5}} for number in range(281)]
+    state.langfuse_client.api.trace.list = _serve_v1_pages(rows, [])
+
+    with pytest.raises(RuntimeError, match="read 200 rows .* found 1 that match .* limit=1 "):
+        asyncio.run(server.fetch_traces(FakeContext(state), age=10, metadata={"rare": True}))
+    result = asyncio.run(server.fetch_traces(FakeContext(state), age=10, metadata={"rare": True}, limit=1))
+
+    assert [trace["id"] for trace in result["data"]] == ["t_5"]
+
+
 def test_fetch_traces_metadata_filter_compares_json_types(state):
     """In Python True == 1 and a missing key reads as None, so a filter must look at JSON types and key presence."""
     from langfuse_mcp.__main__ import fetch_traces

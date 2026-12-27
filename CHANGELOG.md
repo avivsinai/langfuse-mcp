@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - On servers without Observations API v2, `fetch_traces` and `fetch_sessions` accept `limit` over 100. They failed with HTTP status 400, because the v1 routes serve at most 100 rows. `fetch_traces`, `fetch_sessions`, `fetch_observations` and the route-decision tools now read more server pages and return as many rows as you asked for. `fetch_observations` returned 100.
 - On these servers, `fetch_sessions` returns `metadata.next_page`. It returned the newest page and only `total` showed that more sessions exist.
+- On these servers, `fetch_traces(metadata=...)` and the route-decision tools search all pages for matches, and `page`, `limit`, `next_page` and `total` count matches. They filtered one page after the fetch, so an answer could have 0 rows although matches exist, with the number of unfiltered rows in `total`. A search reads the newest 5,000 rows; if it needs more, it fails with `ERR_LANGFUSE_V2_SCAN_LIMIT` and says how to get the matches it found.
 - `fetch_traces(metadata=...)` compares JSON types. `{"num": 1}` also returned traces with `true`, `{"flag": true}` also returned `1`, and `{"key": null}` returned every trace without the key. `1` and `1.0` stay equal. On Observations API v2 this applies to null and nested values; the server compares the others.
 
 ## [0.15.0] - 2026-12-26
