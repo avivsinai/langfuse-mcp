@@ -924,6 +924,18 @@ def test_full_json_string_ends_with_a_note_when_more_rows_exist(state, tool_name
     assert rows(2) == [{"id": "row_2"}]
 
 
+def test_fetch_trace_drops_observations_the_server_sent_unasked(state):
+    """Langfuse before 3.166 ignores ``fields`` on GET /traces/{id} and sends every observation."""
+    from langfuse_mcp.__main__ import fetch_trace
+
+    row = {"id": "trace_1", "name": "t", "observations": [{"id": "obs_1", "input": "large"}]}
+    state.langfuse_client.api.trace.get = lambda trace_id, request_options=None: dict(row)
+
+    result = asyncio.run(fetch_trace(FakeContext(state), trace_id="trace_1", include_observations=False))
+
+    assert result["data"]["observations"] == []
+
+
 def test_metadata_filter_searches_every_page_of_the_legacy_route(state):
     """The v1 routes return unfiltered pages, so matches past the first page must be found and counted as matches."""
     from langfuse_mcp.__main__ import fetch_traces

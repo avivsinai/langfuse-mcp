@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On these servers, `fetch_traces(metadata=...)` and the route-decision tools search all pages for matches, and `page`, `limit`, `next_page` and `total` count matches. They filtered one page after the fetch, so an answer could have 0 rows although matches exist, with the number of unfiltered rows in `total`. A search reads the newest 5,000 rows; if it needs more, it fails with `ERR_LANGFUSE_V2_SCAN_LIMIT` and says how to get the matches it found.
 - `summarize_route_decisions` counts all decisions. It counted one page of 200 and named the result `total_decisions`. If you pass `limit` and more decisions exist, the count has the new name `page_decisions`.
 - `list_dataset_items`, and `list_dataset_run_items` on servers without the Experiments API, return `metadata.next_page`. Only `total` showed that more items exist.
+- `fetch_trace` without `include_observations` returns `observations: []` on Langfuse older than 3.166. These servers ignore the request to leave observations out, so the answer had all of them.
 - `fetch_traces(metadata=...)` compares JSON types. `{"num": 1}` also returned traces with `true`, `{"flag": true}` also returned `1`, and `{"key": null}` returned every trace without the key. `1` and `1.0` stay equal. On Observations API v2 this applies to null and nested values; the server compares the others.
 
 ## [0.15.0] - 2026-12-26

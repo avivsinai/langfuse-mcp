@@ -2673,6 +2673,10 @@ def fetch_trace(
             logger.debug("Trace response normalized into dictionary structure")
             raw_trace = _sdk_object_to_python({"trace": raw_trace})
 
+        if not include_observations and raw_trace.get("observations"):
+            # Langfuse before 3.166 ignores the ``fields`` parameter; newer servers answer with an empty list.
+            raw_trace["observations"] = []
+
         # If include_observations is True and the API did not hydrate them, fetch and embed
         if include_observations and raw_trace:
             embedded = raw_trace.get("observations", []) if isinstance(raw_trace, dict) else []
